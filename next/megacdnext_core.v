@@ -18,6 +18,8 @@
 //   [18] PAL                                   [19] pads off (menu open)
 //   [20] swap the joystick ports               [21] Mega Drive pad scan
 //   [22] export (overseas) console             [23] 3-button pads
+//   [24] high sprite limit                     [25] FM chip YM3438 (else YM2612)
+//   [26] CRAM dots                             [27] backup RAM cartridge (128 KB) fitted
 // joy_mask (register 0x19) = keyboard pad, MiSTer's SNES order (fw input.c):
 //   [0] R [1] L [2] D [3] U [4] A [5] B [6] X [7] Y [8] L [9] R [10] Select [11] Start
 //
@@ -189,7 +191,7 @@ host_soc #(
 	.msu_cmd      (), .msu_cmd_t (), .msu_aw (), .msu_aw_t (),
 	.msu_r0       (32'd0), .msu_r1 (32'd0), .msu_r2 (32'd0),
 	.core_status  (vid_dbg1),
-	.core_status2 (vid_dbg2),
+	.core_status2 ({rcart_dirty, vid_dbg2[30:0]}),
 	.cd_dat_wr    (), .cd_dat(), .cd_stat_wr(), .cd_stat(),
 	.cd_comm      (96'd0),
 	.cd_comm_send (1'b0),
@@ -201,7 +203,7 @@ host_soc #(
 	.brm_we       (hbrm_we),
 	.brm_wd       (hbrm_wd),
 	.brm_q        (hbrm_q),
-	.brm_dirty    (brm_dirty),
+	.brm_dirty    (brm_dirty | rcart_dirty),
 	.brm_dirty_clr(brm_dirty_clr),
 	.cdc_wr       (cdc_wr),
 	.cdc_kind     (cdc_kind),
@@ -338,7 +340,7 @@ gen gen
 	.HBL       (vid_hbl),
 	.VBL       (vid_vbl),
 	.BORDER    (1'b0),
-	.CRAM_DOTS (1'b0),
+	.CRAM_DOTS (cfg[26]),
 	.CE_PIX    (vid_ce),
 	.FIELD     (),
 	.INTERLACE (),
@@ -373,9 +375,9 @@ gen gen
 	.ENABLE_FM (1'b1),
 	.ENABLE_PSG(1'b1),
 	.EN_HIFI_PCM(1'b0),
-	.LADDER    (1'b1),
+	.LADDER    (~cfg[25]),
 	.LPF_MODE  (2'd0),
-	.OBJ_LIMIT_HIGH(1'b0),
+	.OBJ_LIMIT_HIGH(cfg[24]),
 
 	.RAM_CE_N  (GEN_RAM_CE_N),
 	.RAM_RDY   (~md_busy),
@@ -405,8 +407,9 @@ assign GEN_DTACK_N = MCD_DTACK_N & CART_DTACK_N;
 
 // ------------------------------------------------------------------ the cartridge slot
 // MiSTer's CART: a Mega Drive cartridge's ROM (cart_mode), else the place
-// of the Mega CD's backup RAM cartridge (not fitted: RAM_ID 255).  No
-// mappers and no cartridge save RAM (MiSTer's MegaCD core has none either).
+// of the Mega CD's backup RAM cartridge (0.12: 128 KB when cfg[27], a byte
+// in the low half of each word from SRAM 0x100000; the firmware keeps it in
+// a file).  No mappers and no game cartridge save RAM (as MiSTer's core).
 wire [15:0] CART_DO;
 wire        CART_DTACK_N, CART_CART_N, CART_ROM_CE_N, CART_RAM_CE_N;
 wire [21:1] CART_VA = GEN_VA[21:1] & {cart_mask, 12'hFFF};
@@ -416,7 +419,7 @@ CART CART
 	.CLK      (clk_sys),
 	.ENABLE   (1'b1),
 	.ROM_MODE (cart_mode),
-	.RAM_ID   (8'd255),
+	.RAM_ID   ((cfg[27] & ~cart_mode) ? 8'd4 : 8'd255),   // 4: 128 KB (0.12)
 	.VA       (GEN_VA),
 	.VDI      (GEN_VDO),
 	.VDO      (CART_DO),
@@ -627,6 +630,7 @@ wire       pb_req = ~(pb_valid && pb_tag == PCM_AB) & rst_n;
 
 reg  [1:0] tst_s = 0;
 reg        tst_busy = 0;
+reg        rcart_dirty = 0;      // the backup RAM cartridge was written (cleared with the backup RAM's flag)
 
 localparam C_MD = 0, C_PRG = 1, C_W0 = 2, C_W1 = 3, C_PAW = 4, C_PAR = 5, C_PB = 6, C_HOST = 7;
 localparam S_IDLE = 0, S_RD1 = 1, S_RD2 = 2, S_WR1 = 3, S_WR2 = 4, S_WR3 = 5;
@@ -638,6 +642,7 @@ reg [15:0] acc_tag = 0;
 always @(posedge clk_sys) begin
 	wr0_ack <= 0;
 	wr1_ack <= 0;
+	if (brm_dirty_clr) rcart_dirty <= 0;
 	tst_s <= {tst_s[0], tst_req_t};
 	if (tst_s[1] ^ tst_s[0]) tst_busy <= 1;
 
@@ -683,12 +688,13 @@ always @(posedge clk_sys) begin
 			who <= C_MD; md_taken <= 1; md_bsy <= 1;
 			sram_a <= !GEN_RAM_CE_N  ? W_WORK + GEN_VA[15:1] :
 			          !CART_ROM_CE_N ? W_CART + CART_VA :
-			          !CART_RAM_CE_N ? W_CART + GEN_VA[19:1] :      // (the RAM cartridge's place: not fitted)
+			          !CART_RAM_CE_N ? W_CART + GEN_VA[17:1] :      // the backup RAM cartridge
 			                           W_BIOS + GEN_VA[16:1];
 			if (md_rd) begin sram_oe_n <= 0; st <= S_RD1; end
 			else begin
 				sram_dout <= GEN_VDO; sram_dout_en <= 1;
 				sram_ub_n <= ~md_wrh; sram_lb_n <= ~md_wrl;
+				if (!CART_RAM_CE_N) rcart_dirty <= 1;
 				st <= S_WR1;
 			end
 		end

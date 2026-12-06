@@ -12,7 +12,7 @@
 #include "fatfs/ff.h"
 #include "mcd.h"
 
-#define VERSION "NEXTMegaCD 0.11"
+#define VERSION "NEXTMegaCD 0.12"
 #define MACHINE "Mega Drive + Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -31,6 +31,10 @@
 #define CC_MDPAD    (1u << 21)
 #define CC_EXPORT   (1u << 22)
 #define CC_J3BUT    (1u << 23)
+#define CC_SPRLIM   (1u << 24)
+#define CC_YM3438   (1u << 25)
+#define CC_CRAMDOT  (1u << 26)
+#define CC_RAMCART  (1u << 27)
 
 // SRAM (byte addresses)
 #define BIOS_ADDR   0x000000u
@@ -60,6 +64,10 @@ static uint8_t vga_mode;         // VGA connector: 0 as the Next is set up, 1 31
 static int8_t  next_rgb = -1;    // /machines/next/config.ini scandoubler=0: RGB (SCART)
 static uint8_t hdmi720;          // HDMI as 1280x720p 60 Hz instead of 720x480p (VGA then off)
 static uint8_t autoload = 1;
+static uint8_t sprlimit;         // more sprites a line than the real console (less flicker)
+static uint8_t ym3438;           // FM chip: YM3438 (Mega Drive 2) instead of YM2612
+static uint8_t cramdots;         // the real VDP's dots when the palette is written mid-line
+static uint8_t ramcart;          // backup RAM cartridge (128 KB) fitted
 
 static uint32_t cfg_shadow;      // core_cfg
 static int running;              // the BIOS is loaded and the console runs
@@ -77,10 +85,11 @@ static void cfg_save(void)
 	FIL f; UINT n; char *line = (char *)scratch + 2048;
 	if (f_open(&f, cfg_name(), FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return;
 	snprintf_(line, 1000, "disc=%s\nmdpads=%u\npad3=%u\njoyswap=%u\nregion=%s\nscanlines=%u\naspect=%s\n"
-	                      "hdmi_audio=%u\nhdmi_video=%s\nvga=%s\nautoload=%u\n",
+	                      "hdmi_audio=%u\nhdmi_video=%s\nvga=%s\nautoload=%u\nsprite_limit=%s\nfm_chip=%s\ncram_dots=%u\nram_cart=%u\n",
 	          disc_path, mdpad, pad3, joyswap, region_cfg[region & 3], scanlines,
 	          aspect43 ? "4:3" : "wide", hdmi_audio, hdmi720 ? "720p" : "480p",
-	          vga_mode == 1 ? "31k" : vga_mode == 2 ? "15k" : "auto", autoload);
+	          vga_mode == 1 ? "31k" : vga_mode == 2 ? "15k" : "auto", autoload,
+	          sprlimit ? "high" : "normal", ym3438 ? "ym3438" : "ym2612", cramdots, ramcart);
 	f_write(&f, line, strlen(line), &n);
 	f_close(&f);
 }
@@ -134,6 +143,10 @@ static __attribute__((noinline)) void cfg_load(void)
 			else if (!strcmp(l, "hdmi_video")) hdmi720 = !strcmp(v, "720p");
 			else if (!strcmp(l, "vga")) vga_mode = !strcmp(v, "31k") ? 1 : !strcmp(v, "15k") ? 2 : 0;
 			else if (!strcmp(l, "autoload")) autoload = v[0] != '0';
+			else if (!strcmp(l, "sprite_limit")) sprlimit = v[0] == 'h';
+			else if (!strcmp(l, "fm_chip")) ym3438 = !strcmp(v, "ym3438");
+			else if (!strcmp(l, "cram_dots")) cramdots = v[0] == '1';
+			else if (!strcmp(l, "ram_cart")) ramcart = v[0] == '1';
 		}
 		if (!e) break;
 		l = e + 1;
@@ -152,7 +165,11 @@ static int eff_region(void) { return region ? region : cart_in && cart_region ? 
 
 static void core_write(void)
 {
-	uint32_t c = cfg_shadow & ~(CC_MDPAD | CC_SWAP | CC_PADS_OFF | CC_PAL | CC_EXPORT | CC_J3BUT);
+	uint32_t c = cfg_shadow & ~(CC_MDPAD | CC_SWAP | CC_PADS_OFF | CC_PAL | CC_EXPORT | CC_J3BUT | CC_SPRLIM | CC_YM3438 | CC_CRAMDOT | CC_RAMCART);
+	if (sprlimit) c |= CC_SPRLIM;
+	if (ym3438)   c |= CC_YM3438;
+	if (cramdots) c |= CC_CRAMDOT;
+	if (ramcart)  c |= CC_RAMCART;
 	int r = eff_region();
 	if (mdpad)    c |= CC_MDPAD;
 	if (joyswap)  c |= CC_SWAP;
@@ -168,6 +185,7 @@ static void core_write(void)
 // SRAM port: byte address, one 16-bit word at a time
 static inline void tst_wait(void) { while (TST_CTRL & 1) ; }
 static void tst_wr(uint32_t a, uint16_t d) { TST_ADDR = a; TST_DATA = d; tst_wait(); }
+static uint16_t tst_rd(uint32_t a) { TST_ADDR = a; TST_CTRL = 1; tst_wait(); return TST_DATA; }
 
 static char status_msg[34];
 
@@ -213,15 +231,60 @@ static void brm_save(void)
 	f_close(&f);
 }
 
+// The backup RAM cartridge (0.12): 128 KB, kept in /megacd/ramcart.brm.  In
+// the SRAM it is a byte in the low half of each word from CART_ADDR (the
+// place a game cartridge's ROM takes: the two are never in together).
+#define RCART_SIZE 0x20000u
+static const char *rcart_name(void) { return "/megacd/ramcart.brm"; }
+
+static __attribute__((noinline)) void rcart_load(void)
+{
+	FIL f; UINT n = 0;
+	uint32_t a = 0;
+	if (f_open(&f, rcart_name(), FA_READ) == FR_OK) {
+		while (a < RCART_SIZE) {
+			if (f_read(&f, scratch, 2048, &n) != FR_OK || n != 2048) break;
+			for (int i = 0; i < 2048; i++) tst_wr(CART_ADDR + (a + i) * 2, scratch[i]);
+			a += 2048;
+		}
+		f_close(&f);
+		if (a == RCART_SIZE) return;
+	}
+	// a new one, formatted (as MiSTer's Main: the directory's end, 2045 free blocks)
+	for (a = 0; a < RCART_SIZE - 64; a++) tst_wr(CART_ADDR + a * 2, 0);
+	for (int i = 0; i < 64; i++) {
+		uint8_t b = brm_tail[i];
+		if (i >= 16 && i < 24) b = (i & 1) ? 0xFD : 0x07;
+		tst_wr(CART_ADDR + (RCART_SIZE - 64 + i) * 2, b);
+	}
+}
+
+static void rcart_save(void)
+{
+	FIL f; UINT n;
+	if (f_open(&f, rcart_name(), FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return;
+	for (uint32_t a = 0; a < RCART_SIZE; a += 1024) {
+		mcd_poll();                        // (the disc goes on being read meanwhile)
+		for (int i = 0; i < 1024; i++) scratch[i] = (uint8_t)tst_rd(CART_ADDR + (a + i) * 2);
+		f_write(&f, scratch, 1024, &n);
+	}
+	f_close(&f);
+}
+
 static void brm_poll(void)
 {
 	static uint32_t next, last_write;
-	static int pending;
+	static int pending, rpending;
 	uint32_t now = millis();
 	if ((int32_t)(now - next) < 0) return;
 	next = now + 250;
-	if (BRM_DIRTY & 1) { pending = 1; last_write = now; }
-	else if (pending && now - last_write > 1500) { pending = 0; brm_save(); }
+	int rc = (VID_DBG2 >> 31) & 1;         // the cartridge's part of the flag
+	if (BRM_DIRTY & 1) { if (rc) rpending = 1; else pending = 1; last_write = now; }
+	else if ((pending || rpending) && now - last_write > 1500) {
+		if (pending) brm_save();
+		if (rpending && ramcart && !cart_in) rcart_save();
+		pending = rpending = 0;
+	}
 }
 
 // ------------------------------------------------------------ BIOS
@@ -338,6 +401,8 @@ static int console_start(const char *disc)
 	mcd_unload();
 	if (cart) { status_msg[0] = 0; if (!cart_load(disc)) return 0; }
 	else if (disc && !mcd_load(disc, &why)) strlcpy_(status_msg, why, sizeof(status_msg));
+	if (!cart && ramcart) rcart_load();
+	(void)BRM_DIRTY;
 	mcd_reset();
 	core_write();
 	delay_ms(10);                      // the video RAM is cleared meanwhile
@@ -462,8 +527,9 @@ static void win_start(const char *name)
 }
 
 // ------------------------------------------------------------ menu
-enum { M_MAIN, M_FILES, M_CTRL };
-enum { MI_DISC, MI_EJECT, MI_RESET, MI_CTRL, MI_REGION, MI_ASPECT, MI_SCAN, MI_HDMI, MI_TIMING, MI_VGA, MI_AUTO, MI_EXIT, MAIN_ITEMS };
+enum { M_MAIN, M_FILES, M_CTRL, M_OPTS };
+enum { OI_SPR, OI_FM, OI_DOTS, OI_RCART, OI_BACK, OPT_ITEMS };
+enum { MI_DISC, MI_EJECT, MI_RESET, MI_CTRL, MI_OPTS, MI_REGION, MI_ASPECT, MI_SCAN, MI_HDMI, MI_TIMING, MI_VGA, MI_AUTO, MI_EXIT, MAIN_ITEMS };
 enum { CI_MDPAD, CI_PAD3, CI_SWAP, CI_BACK, CTRL_ITEMS };
 
 static int scroll_t, scroll_on;
@@ -514,6 +580,7 @@ static void draw_menu(void)
 			case MI_EJECT:    osd_item(l, IC_EJECT, cart_in ? "Remove cartridge" : "Eject disc", 0, sel, 0); break;
 			case MI_RESET:    osd_item(l, IC_RESET, "Reset console", 0, sel, 0); break;
 			case MI_CTRL:     osd_item(l, IC_JOYSTICK, "Controls", "pads", sel, 0); break;
+			case MI_OPTS:     osd_item(l, IC_CHIPSET, "Console options", 0, sel, 0); break;
 			case MI_REGION:   if (!region) { snprintf_(v, sizeof(v), "Auto: %s", region_names[eff_region()]); osd_item(l, IC_MACHINE, "Region", v, sel, 1); }
 			                  else osd_item(l, IC_MACHINE, "Region", region_names[region], sel, 1);
 			                  break;
@@ -529,13 +596,23 @@ static void draw_menu(void)
 			case MI_EXIT:     osd_item(l, IC_EXIT, "Exit menu", 0, sel, 0); break;
 			}
 		}
-		osd_rule(1 + MI_EJECT); osd_rule(1 + MI_RESET); osd_rule(1 + MI_CTRL); osd_rule(1 + MI_VGA); osd_rule(1 + MI_AUTO);
+		osd_rule(1 + MI_EJECT); osd_rule(1 + MI_RESET); osd_rule(1 + MI_OPTS); osd_rule(1 + MI_VGA); osd_rule(1 + MI_AUTO);
 		if (!sd_mounted) draw_footer("No SD card / FAT32", 1);
 		else if (status_msg[0]) draw_footer(status_msg, 1);
 		else if (!running) draw_footer("Put boot.rom in /megacd", 1);
 		else if (!mcd_loaded() && !cart_in) draw_footer("Choose a disc or cartridge", 0);
 		else if (menu_sel >= MI_REGION && menu_sel <= MI_AUTO) draw_footer("\x1e \x1f change   Esc close", 0);
 		else draw_footer("Enter select   Esc close", 0);
+	}
+	else if (menu_mode == M_OPTS) {
+		draw_title("Console options");
+		osd_item(1 + OI_SPR,   IC_VIDEO,   "Sprite limit", sprlimit ? "high (less flicker)" : "normal", menu_sel == OI_SPR, 1);
+		osd_item(1 + OI_FM,    IC_AUDIO,   "FM chip", ym3438 ? "YM3438 (MD 2)" : "YM2612 (MD 1)", menu_sel == OI_FM, 1);
+		osd_item(1 + OI_DOTS,  IC_VIDEO,   "CRAM dots", cramdots ? "on" : "off", menu_sel == OI_DOTS, 1);
+		osd_item(1 + OI_RCART, IC_RAM,     "Backup RAM cart", ramcart ? "128 KB" : "none", menu_sel == OI_RCART, 1);
+		osd_item(1 + OI_BACK,  IC_EXIT,    "Back", 0, menu_sel == OI_BACK, 0);
+		osd_rule(1 + OI_RCART);
+		draw_footer(menu_sel == OI_RCART ? "Restarts the console" : menu_sel == OI_BACK ? "Enter select   Esc back" : "\x1e \x1f change   Esc back", 0);
 	}
 	else if (menu_mode == M_CTRL) {
 		draw_title("Controls");
@@ -619,6 +696,7 @@ static __attribute__((noinline)) void menu_key(int k)
 			                    console_start(disc_path[0] ? disc_path : 0);
 			                } break;
 			case MI_CTRL:   if (k == MK_ENTER || k == MK_RIGHT) { menu_mode = M_CTRL; menu_sel = 0; } break;
+			case MI_OPTS:   if (k == MK_ENTER || k == MK_RIGHT) { menu_mode = M_OPTS; menu_sel = 0; } break;
 			case MI_REGION: region = (region + (d < 0 ? 3 : 1)) & 3; cfg_save();
 			                if (running) console_start(disc_path[0] ? disc_path : 0);
 			                break;
@@ -630,6 +708,20 @@ static __attribute__((noinline)) void menu_key(int k)
 			case MI_AUTO:   autoload = !autoload; cfg_save(); break;
 			case MI_EXIT:   if (k == MK_ENTER) { menu_close(); return; } break;
 			}
+			break;
+		}
+	}
+	else if (menu_mode == M_OPTS) {
+		switch (k) {
+		case MK_UP:   menu_sel = (menu_sel + OPT_ITEMS - 1) % OPT_ITEMS; break;
+		case MK_DOWN: menu_sel = (menu_sel + 1) % OPT_ITEMS; break;
+		case MK_ESC: case MK_BACK: menu_mode = M_MAIN; menu_sel = MI_OPTS; break;
+		case MK_LEFT: case MK_RIGHT: case MK_ENTER:
+			if (menu_sel == OI_SPR)        { sprlimit = !sprlimit; core_write(); cfg_save(); }
+			else if (menu_sel == OI_FM)    { ym3438 = !ym3438; core_write(); cfg_save(); }
+			else if (menu_sel == OI_DOTS)  { cramdots = !cramdots; core_write(); cfg_save(); }
+			else if (menu_sel == OI_RCART) { ramcart = !ramcart; cfg_save(); if (running) console_start(disc_path[0] ? disc_path : 0); }
+			else if (k == MK_ENTER) { menu_mode = M_MAIN; menu_sel = MI_OPTS; }
 			break;
 		}
 	}

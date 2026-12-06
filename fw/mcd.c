@@ -45,6 +45,7 @@ static int32_t toc_end;
 static uint16_t sector_size;     // the data track's
 static int loaded;
 static char cue_path[PATH_LEN];
+static char pathbuf[PATH_LEN];    // a track file's path, while it is opened (one at a time)
 static FIL fdata;                // the data track (the first file)
 static FIL faud;                 // the audio track being played
 static int faud_file = -1;       // its FILE number, -1 none
@@ -110,7 +111,7 @@ static int cue_file_path(int n, char *out)
 
 static int open_audio(int file)
 {
-	static char p[PATH_LEN];
+	char *p = pathbuf;
 	if (faud_file == file) return 1;
 	if (faud_file >= 0) f_close(&faud);
 	faud_file = -1;
@@ -140,7 +141,7 @@ static int load_cue(const char **why)
 {
 	FIL f; UINT got;
 	char *buf = (char *)secbuf, line[160];
-	static char fname[PATH_LEN];
+	char *fname = pathbuf;
 	if (f_open(&f, cue_path, FA_READ) != FR_OK) { *why = "Can't open the .cue"; return 0; }
 	int pregap = 0, file_n = -1, opened = 0;
 	int32_t fsize = 0;
@@ -165,10 +166,10 @@ static int load_cue(const char **why)
 			if (*n == '"') { n++; e = strchr(n, '"'); } else e = strchr(n, ' ');
 			char *rest = e ? e + 1 : n + strlen(n);
 			if (e) *e = 0;
-			strlcpy_(fname, cue_path, sizeof(fname));
+			strlcpy_(fname, cue_path, PATH_LEN);
 			char *s = strrchr(fname, '/');
 			if (s) s[1] = 0; else fname[0] = 0;
-			strlcat_(fname, n, sizeof(fname));
+			strlcat_(fname, n, PATH_LEN);
 			FILINFO fi;
 			if (f_stat(fname, &fi) != FR_OK) { f_close(&f); *why = "A .bin of the .cue is missing"; return 0; }
 			if (!strchr(rest, 'B') && !strchr(rest, 'M') && !strchr(rest, 'W')) { f_close(&f); *why = "Unsupported file in the .cue"; return 0; }
@@ -237,7 +238,7 @@ static int load_cue(const char **why)
 
 int mcd_load(const char *cue, const char **why)
 {
-	static char p[PATH_LEN];
+	char *p = pathbuf;
 	UINT n;
 	mcd_unload();
 	strlcpy_(cue_path, cue, sizeof(cue_path));
