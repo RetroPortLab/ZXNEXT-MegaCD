@@ -4,11 +4,12 @@ rem NEXTMegaCD (KS3): builds the core in a fresh Vivado, then copies the
 rem bitstream to any Next SD card it finds (a drive with TBBLUE.FW), into
 rem \machines\megacd (made if missing, with its core.cfg and core.nxi), and
 rem makes \megacd for the BIOS and the discs.
-rem This file is named for the version (build_all_0.1.bat now) and is renamed
+rem This file is named for the version (build_all_0.2.bat now) and is renamed
 rem with every one.
 rem It also makes a release named after the version in fw\main.c:
-rem release\NEXTMegaCD_0.1\ (the files as they go on the SD card) and
-rem release\NEXTMegaCD_0.1.zip.
+rem release\NEXTMegaCD_0.2\ (the files as they go on the SD card) and
+rem release\NEXTMegaCD_0.2.zip.
+rem Vivado's output goes to vivado\build\vivado.log too.
 rem If the build fails, vivado\build\utilization_synth_hier.rpt says how
 rem big each part came out (it is written before placing).
 rem Made by Claude for Mike's Retro Port Lab builds.
@@ -27,7 +28,7 @@ if not defined VIV (
 )
 echo Vivado: !VIV!
 
-rem ---- the release name: VERSION in fw\main.c ("NEXTMegaCD 0.1" -> NEXTMegaCD_0.1)
+rem ---- the release name: VERSION in fw\main.c ("NEXTMegaCD 0.2" -> NEXTMegaCD_0.2)
 set REL=
 for /f tokens^=2^ delims^=^" %%V in ('findstr /c:"#define VERSION " "..\fw\main.c"') do set "REL=%%V"
 if not defined REL set "REL=NEXTMegaCD"
@@ -37,8 +38,9 @@ set FAILED=
 
 echo.
 echo ===== Mega CD =====
+if not exist "build\" mkdir "build"
 if exist "build\nextmegacd.bit" del "build\nextmegacd.bit"
-call "!VIV!" -mode batch -nojournal -nolog -source build.tcl
+call "!VIV!" -mode batch -nojournal -log build\vivado.log -source build.tcl
 if not exist "build\nextmegacd.bit" ( echo *** MEGA CD FAILED *** & set "FAILED=!FAILED! MegaCD" )
 
 if exist "build\nextmegacd.bit" (

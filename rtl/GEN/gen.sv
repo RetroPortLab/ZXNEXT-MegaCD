@@ -127,7 +127,7 @@ module gen
 	output        RAM_CE_N,
 	input         RAM_RDY,
 
-	output        RFS,
+	output reg    RFS,         // (NEXTMegaCD: reg; Vivado wants it so, Quartus did not mind)
 	input         RFS_RDY,
 
 	input         GG_RESET,
