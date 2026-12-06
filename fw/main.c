@@ -12,7 +12,7 @@
 #include "fatfs/ff.h"
 #include "mcd.h"
 
-#define VERSION "NEXTMegaCD 0.15"
+#define VERSION "NEXTMegaCD 0.16"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -64,7 +64,7 @@ static uint8_t aspect43 = 1;     // 720p: 4:3 (896 wide) instead of wider (1024)
 static uint8_t hdmi_audio = 1;
 static uint8_t vga_mode;         // VGA connector: 0 as the Next is set up, 1 31 kHz, 2 15 kHz RGB
 static int8_t  next_rgb = -1;    // /machines/next/config.ini scandoubler=0: RGB (SCART)
-static uint8_t hdmi720;          // HDMI as 1280x720p 60 Hz instead of 720x480p (VGA then off)
+static uint8_t hdmi720 = 1;      // (0.16: 720p on a new install) HDMI as 1280x720p 60 Hz instead of 720x480p (VGA then off)
 static uint8_t autoload = 1;
 static uint8_t sprlimit;         // more sprites a line than the real console (less flicker)
 static uint8_t ym3438;           // FM chip: YM3438 (Mega Drive 2) instead of YM2612
