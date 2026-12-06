@@ -99,7 +99,7 @@ module host_soc #(
 
 	// video options: [1:0] scanlines (0 off, 1 25 %, 2 50 %, 3 75 %), [2] HDMI fit
 	// all 754 pixels, [8:3] HDMI crop start (17 = centred), [9] status boxes
-	output reg [15:0] video_cfg = 16'h0288,
+	output reg [15:0] video_cfg = 16'h0008,
 
 	// core control (PCENext): written by the firmware, meaning set by the core
 	output reg [31:0] core_cfg = 0,

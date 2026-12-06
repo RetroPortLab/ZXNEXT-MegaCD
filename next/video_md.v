@@ -89,13 +89,21 @@ reg         first = 1;
 reg  [11:0] pix_hold = 0;      // the colour shown now, for 15 kHz
 // lines: the master clocks / 3420, rounded (x 1226 / 2^22)
 wire [31:0] fl_n = ({11'd0, fclk} + 32'd1710) * 32'd1226;
-reg         vfirst = 0;        // the next line start is the frame's first picture line
-wire        vstart  = ce_pix && !vbl_in && vbl_d;
-wire        lstart  = ce_pix && !hbl_in && !vbl_in && (hbl_d || vbl_d);
-wire  [1:0] lin_new = (vfirst || vstart) ? 2'd0 : lin + 2'd1;
+// Lines start only where the horizontal blanking ends.  Without the border
+// the VDP's VBL changes where its line counter steps, near the end of the
+// picture (H40: after pixel 305), so the frame's VBL falls mid-line: 0.15
+// and before started line 0 there, with 15 pixels of the line before, and
+// showed it as a line of rubbish at the top.  Now the frame's first line is
+// the first whole line after VBL falls, and a line runs to its HBL whatever
+// VBL does (the last line's end).
+reg         vseen = 1;         // VBL seen since the last frame start
+reg         inl = 0;           // in a line's picture
+wire        lstart  = ce_pix && !hbl_in && hbl_d && !vbl_in;
+wire        vstart  = lstart && vseen;
+wire  [1:0] lin_new = vstart ? 2'd0 : lin + 2'd1;
 // (one write port, so the buffer is a block RAM: 0.7 wrote it from two
 // places and Vivado made it of 1,000 LUTs)
-wire        lb_we = lstart || (ce_pix && !hbl_in && !vbl_in && xin != 10'd512);
+wire        lb_we = lstart || (ce_pix && inl && !hbl_in && xin != 10'd512);
 wire [10:0] lb_wa = lstart ? {lin_new, 9'd0} : {lin, xin[8:0]};
 always @(posedge clk_sys) if (lb_we) lbuf[lb_wa] <= {r_in, g_in, b_in};
 always @(posedge clk_sys) begin
@@ -111,11 +119,13 @@ always @(posedge clk_sys) begin
 		lin    <= lin_new;
 		h40_l[lin_new] <= h40_in;
 		xin    <= 10'd1;
-		vfirst <= 0;
+		inl    <= 1;
 	end
-	else if (ce_pix && !hbl_in && !vbl_in && xin != 10'd512) xin <= xin + 1'd1;
+	else if (ce_pix && inl && !hbl_in && xin != 10'd512) xin <= xin + 1'd1;
+	if (ce_pix && hbl_in) inl <= 0;
+	if (ce_pix && vbl_in) vseen <= 1;
 	if (vstart) begin                          // the frame's picture starts
-		if (!lstart) vfirst <= 1;
+		vseen <= 0;
 		f_prev <= fclk; n_prev <= fl_n[31:22];
 		fld_prev <= fld_cur; fld_cur <= ~fld_cur;
 		v224_l <= ~v30_in;
