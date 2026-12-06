@@ -319,6 +319,7 @@ wire [31:0] vram32_q;
 
 dpram #(.addr_width(14)) vram_l1
 (
+	.enable_a(1'b1), .cs_a(1'b1), .enable_b(1'b1), .cs_b(1'b1), .data_b(8'd0),
 	.clock(MCLK),
 	.address_a(vram_a[15:2]),
 	.data_a(vram_d[7:0]),
@@ -332,6 +333,7 @@ dpram #(.addr_width(14)) vram_l1
 
 dpram #(.addr_width(14)) vram_u1
 (
+	.enable_a(1'b1), .cs_a(1'b1), .enable_b(1'b1), .cs_b(1'b1), .data_b(8'd0),
 	.clock(MCLK),
 	.address_a(vram_a[15:2]),
 	.data_a(vram_d[15:8]),
@@ -345,6 +347,7 @@ dpram #(.addr_width(14)) vram_u1
 
 dpram #(.addr_width(14)) vram_l2
 (
+	.enable_a(1'b1), .cs_a(1'b1), .enable_b(1'b1), .cs_b(1'b1), .data_b(8'd0),
 	.clock(MCLK),
 	.address_a(vram_a[15:2]),
 	.data_a(vram_d[7:0]),
@@ -358,6 +361,7 @@ dpram #(.addr_width(14)) vram_l2
 
 dpram #(.addr_width(14)) vram_u2
 (
+	.enable_a(1'b1), .cs_a(1'b1), .enable_b(1'b1), .cs_b(1'b1), .data_b(8'd0),
 	.clock(MCLK),
 	.address_a(vram_a[15:2]),
 	.data_a(vram_d[15:8]),
@@ -383,7 +387,7 @@ wire HL;
 
 vdp vdp
 (
-	.RST_n(~reset),
+	.RST_N(~reset),
 	.CLK(MCLK),
 
 	.SEL(VDP_SEL),
@@ -391,21 +395,21 @@ vdp vdp
 	.RNW(MBUS_RNW),
 	.DI(MBUS_DO),
 	.DO(VDP_DO),
-	.DTACK_n(VDP_DTACK_N),
+	.DTACK_N(VDP_DTACK_N),
 
-	.VRAM_req(vram_req),
-	.VRAM_ack(vram_ack),
-	.VRAM_we(vram_we),
-	.VRAM_u_n(vram_u_n),
-	.VRAM_l_n(vram_l_n),
-	.VRAM_a(vram_a),
-	.VRAM_d(vram_d),
-	.VRAM_q(vram_a[1] ? vram_q2 : vram_q1),
+	.vram_req(vram_req),
+	.vram_ack(vram_ack),
+	.vram_we(vram_we),
+	.vram_u_n(vram_u_n),
+	.vram_l_n(vram_l_n),
+	.vram_a(vram_a),
+	.vram_d(vram_d),
+	.vram_q(vram_a[1] ? vram_q2 : vram_q1),
 
-	.VRAM32_req(vram32_req),
-	.VRAM32_ack(vram32_ack),
-	.VRAM32_a(vram32_a),
-	.VRAM32_q(vram32_q),
+	.vram32_req(vram32_req),
+	.vram32_ack(vram32_ack),
+	.vram32_a(vram32_a),
+	.vram32_q(vram32_q),
 	
 	.EXINT(M68K_EXINT),
 	.HL(HL),
@@ -416,17 +420,22 @@ vdp vdp
 
 	.VINT_T80(Z80_VINT),
 
-	.VBUS_addr(VBUS_A),
-	.VBUS_data(MBUS_DI),
-	.VBUS_sel(VBUS_SEL),
-	.VBUS_dtack_n(VDP_MBUS_DTACK_N),
+	.VBUS_ADDR(VBUS_A),
+	.VBUS_DATA(MBUS_DI),
+	.VBUS_SEL(VBUS_SEL),
+	.VBUS_DTACK_N(VDP_MBUS_DTACK_N),
 
 	.BG_N(M68K_BG_N),
 	.BR_N(VBUS_BR_N),
 	.BGACK_N(VBUS_BGACK_N),
 
-//	.VRAM_SPEED(1),
-//	.VSCROLL_BUG(0),
+	// (NEXTMegaCD: the VHDL's defaults given here; from Verilog, Vivado leaves
+	// an unconnected port at 0.  And every port name in the VHDL's own case:
+	// Vivado matches them case-sensitively, so RST_n, VRAM_req and the rest
+	// were not connected at all: no reset, no video RAM, no picture.)
+	.VRAM_SPEED(1'b1),
+	.VSCROLL_BUG(1'b1),
+	.SVP_QUIRK(1'b0),
 	.BORDER_EN(BORDER),
 	.CRAM_DOTS(CRAM_DOTS),
 	.OBJ_LIMIT_HIGH_EN(OBJ_LIMIT_HIGH),
@@ -960,6 +969,7 @@ T80pa Z80
 (
 	.RESET_n(Z80_RESET_N),
 	.CLK(MCLK),
+	.NMI_n(1'b1), .OUT0(1'b0), .DIRSet(1'b0), .DIR(212'd0),
 	.CEN_p(Z80_CLKENp),
 	.CEN_n(Z80_CLKENn),
 //	.CEN(Z80_CLKENn),
@@ -1036,6 +1046,7 @@ wire ZRAM_SEL = ~ZBUS_A[14];
 wire  [7:0] ZRAM_DO;
 dpram #(.addr_width(13)) ramZ80
 (
+	.enable_a(1'b1), .cs_a(1'b1), .enable_b(1'b1), .cs_b(1'b1), .data_b(8'd0), .address_b(13'd0), .wren_b(1'b0), .q_b(),
 	.clock(MCLK),
 	.address_a(ZBUS_A[12:0]),
 	.data_a(ZBUS_DO),

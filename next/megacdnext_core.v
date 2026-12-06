@@ -24,11 +24,16 @@
 // SRAM (4 MB, 2M x 16; byte addresses; the 68000's word order: the upper
 // byte is the even one):
 //   0x000000  BIOS, 128 KB (the main CPU's 000000-01FFFF in CD mode)
+//   0x020000  work RAM, 64 KB (main CPU's FF0000-FFFFFF)
+//   0x030000  PCM RAM, 64 KB (byte n in the word n/2: even = low byte)
+//   0x040000  word RAM bank 0, 128 KB  } in 2M mode the main CPU's 200000-
+//   0x060000  word RAM bank 1, 128 KB  } 23FFFF is the two interleaved
 //   0x080000  PRG-RAM, 512 KB (sub CPU's 000000-07FFFF)
-//   0x100000  word RAM bank 0, 128 KB  } in 2M mode the main CPU's 200000-
-//   0x120000  word RAM bank 1, 128 KB  } 23FFFF is the two interleaved
-//   0x140000  PCM RAM, 64 KB (byte n in the word n/2: even = low byte)
-//   0x150000  work RAM, 64 KB (main CPU's FF0000-FFFFFF)
+//   0x100000  the cartridge's ROM, up to 3 MB (0.11)
+//
+// cart_cfg (register 0x29): [23] a Mega Drive cartridge is in (the console
+// boots it, the Mega CD still there behind it); [8:0] its address mask,
+// bits 21:13 (the ROM's size rounded up to a power of two, less one)
 //
 // GPL-3.0
 
@@ -100,6 +105,7 @@ wire [55:0] keyb_matrix;
 wire  [5:0] joy_l, joy_r;
 wire  [5:0] ext_l, ext_r;
 wire [31:0] core_cfg;
+wire [23:0] cart_cfg_h;
 wire [21:0] kpad;
 wire        tst_req_t, tst_we;
 reg         tst_ack_t = 0;
@@ -179,7 +185,7 @@ host_soc #(
 	.joy_mask     (kpad),
 	.video_cfg    (video_cfg),
 	.core_cfg     (core_cfg),
-	.pad_map      (),
+	.pad_map      (cart_cfg_h),
 	.msu_cmd      (), .msu_cmd_t (), .msu_aw (), .msu_aw_t (),
 	.msu_r0       (32'd0), .msu_r1 (32'd0), .msu_r2 (32'd0),
 	.core_status  (vid_dbg1),
@@ -240,6 +246,14 @@ wire pads_off = cfg[19];
 wire swap  = cfg[20];
 wire export_ = cfg[22];
 wire j3but = cfg[23];
+reg [23:0] cart_cfg = 0;
+`ifdef SIM_CART
+always @(posedge clk_sys) cart_cfg <= `SIM_CART;
+`else
+always @(posedge clk_sys) cart_cfg <= cart_cfg_h;
+`endif
+wire        cart_mode = cart_cfg[23];
+wire  [8:0] cart_mask = cart_cfg[8:0];
 
 reg  [3:0] run_s = 0;
 always @(posedge clk_sys) run_s <= {run_s[2:0], run & ~reset};
@@ -295,7 +309,7 @@ gen gen
 	.RAS2_N    (GEN_RAS2_N),
 	.ROM_N     (EXT_ROM_N),
 	.FDC_N     (EXT_FDC_N),
-	.CART_N    (1'b1),                // no cartridge: the console boots the CD
+	.CART_N    (CART_CART_N),         // a cartridge: the console boots it, else the CD
 	.DISK_N    (1'b0),                // the Mega CD is there
 	.WRL_N     (GEN_WRL_N),
 	.WRH_N     (GEN_WRH_N),
@@ -386,8 +400,42 @@ always @(posedge clk_sys) begin
 	md_busy_d <= md_busy;
 	if (md_busy_d & ~md_busy) md_do_r <= md_do;
 end
-assign GEN_VDI     = !GEN_RAM_CE_N ? md_do_r : MCD_DO;
-assign GEN_DTACK_N = MCD_DTACK_N;
+assign GEN_VDI     = !GEN_RAM_CE_N ? md_do_r : !CART_DTACK_N ? CART_DO : MCD_DO;
+assign GEN_DTACK_N = MCD_DTACK_N & CART_DTACK_N;
+
+// ------------------------------------------------------------------ the cartridge slot
+// MiSTer's CART: a Mega Drive cartridge's ROM (cart_mode), else the place
+// of the Mega CD's backup RAM cartridge (not fitted: RAM_ID 255).  No
+// mappers and no cartridge save RAM (MiSTer's MegaCD core has none either).
+wire [15:0] CART_DO;
+wire        CART_DTACK_N, CART_CART_N, CART_ROM_CE_N, CART_RAM_CE_N;
+wire [21:1] CART_VA = GEN_VA[21:1] & {cart_mask, 12'hFFF};
+CART CART
+(
+	.RST_N    (rst_n),
+	.CLK      (clk_sys),
+	.ENABLE   (1'b1),
+	.ROM_MODE (cart_mode),
+	.RAM_ID   (8'd255),
+	.VA       (GEN_VA),
+	.VDI      (GEN_VDO),
+	.VDO      (CART_DO),
+	.AS_N     (GEN_AS_N),
+	.RNW      (GEN_RNW),
+	.LDS_N    (GEN_LDS_N),
+	.UDS_N    (GEN_UDS_N),
+	.DTACK_N  (CART_DTACK_N),
+	.ASEL_N   (GEN_ASEL_N),
+	.VCLK_CE  (GEN_VCLK_CE),
+	.CE0_N    (GEN_CE0_N),
+	.CART_N   (CART_CART_N),
+	.ROM_CE_N (CART_ROM_CE_N),
+	.ROM_DI   (md_do),
+	.ROM_RDY  (~md_busy),
+	.RAM_CE_N (CART_RAM_CE_N),
+	.RAM_DI   (md_do),
+	.RAM_RDY  (~md_busy)
+);
 
 // ------------------------------------------------------------------ the Mega CD
 wire [17:0] PRG_A;
@@ -537,13 +585,13 @@ assign hbrm_q = hbrm_q_r;
 //   HOST the control CPU's port (loading the BIOS, clearing the RAMs)
 // Fixed priority: the PCM's few, time-critical accesses first, then the
 // Mega Drive's bus, the sub CPU, the word RAM, the control CPU.
-localparam [20:0] W_BIOS = 21'h000000, W_PRG = 21'h040000, W_WR0 = 21'h080000, W_WR1 = 21'h090000,
-                  W_PCM  = 21'h0A0000, W_WORK = 21'h0A8000;
+localparam [20:0] W_BIOS = 21'h000000, W_WORK = 21'h010000, W_PCM = 21'h018000, W_WR0 = 21'h020000,
+                  W_WR1  = 21'h030000, W_PRG  = 21'h040000, W_CART = 21'h080000;
 
 // the request edges (sdram.sv's scheme: a strobe that rose and is not yet taken)
-wire md_rd  = (~GEN_RAM_CE_N | ~MCD_ROM_CE_N) & ~GEN_OE_N;
-wire md_wrl = ~GEN_RAM_CE_N & ~GEN_WRL_N;
-wire md_wrh = ~GEN_RAM_CE_N & ~GEN_WRH_N;
+wire md_rd  = (~GEN_RAM_CE_N | ~MCD_ROM_CE_N | ~CART_ROM_CE_N | ~CART_RAM_CE_N) & ~GEN_OE_N;
+wire md_wrl = (~GEN_RAM_CE_N | ~CART_RAM_CE_N) & ~GEN_WRL_N;
+wire md_wrh = (~GEN_RAM_CE_N | ~CART_RAM_CE_N) & ~GEN_WRH_N;
 wire md_any = md_rd | md_wrl | md_wrh;
 reg  md_taken = 0, md_bsy = 0;
 wire md_req = md_any & ~md_taken & rst_n;
@@ -633,7 +681,10 @@ always @(posedge clk_sys) begin
 		end
 		else if (md_req) begin
 			who <= C_MD; md_taken <= 1; md_bsy <= 1;
-			sram_a <= !GEN_RAM_CE_N ? W_WORK + GEN_VA[15:1] : W_BIOS + GEN_VA[16:1];
+			sram_a <= !GEN_RAM_CE_N  ? W_WORK + GEN_VA[15:1] :
+			          !CART_ROM_CE_N ? W_CART + CART_VA :
+			          !CART_RAM_CE_N ? W_CART + GEN_VA[19:1] :      // (the RAM cartridge's place: not fitted)
+			                           W_BIOS + GEN_VA[16:1];
 			if (md_rd) begin sram_oe_n <= 0; st <= S_RD1; end
 			else begin
 				sram_dout <= GEN_VDO; sram_dout_en <= 1;

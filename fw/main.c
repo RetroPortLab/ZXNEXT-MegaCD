@@ -12,7 +12,7 @@
 #include "fatfs/ff.h"
 #include "mcd.h"
 
-#define VERSION "NEXTMegaCD 0.10"
+#define VERSION "NEXTMegaCD 0.11"
 #define MACHINE "Mega Drive + Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -36,7 +36,10 @@
 #define BIOS_ADDR   0x000000u
 #define BIOS_SIZE   0x20000u
 #define PRG_ADDR    0x080000u
-#define WORK_ADDR   0x150000u
+#define WORK_ADDR   0x020000u
+#define CART_ADDR   0x100000u   // a Mega Drive cartridge's ROM
+#define CART_MAX    0x300000u   // 3 MB
+#define CART_CFG    REG(0x29)   // [23] cartridge in, [8:0] address mask bits 21:13
 
 static FATFS fs[2];
 static int sd_mounted;
@@ -62,6 +65,8 @@ static uint32_t cfg_shadow;      // core_cfg
 static int running;              // the BIOS is loaded and the console runs
 static uint8_t bios_region;      // the BIOS's own: 1 USA, 2 Europe, 3 Japan
 static char bios_dir[128];       // the folder the BIOS came from ("" /megacd)
+static uint8_t cart_in;          // a Mega Drive cartridge is loaded (disc_path is its file)
+static uint8_t cart_region;      // its own: 1 USA, 2 Europe, 3 Japan, 0 unknown
 
 static const char *cfg_name(void) { return "/megacd/nextmegacd.cfg"; }
 static int atoi_(const char *v) { int n = 0; while (*v >= '0' && *v <= '9') n = n * 10 + *v++ - '0'; return n; }
@@ -143,7 +148,7 @@ static void set_video(void)
 	MISC  = (hdmi_audio ? 0 : MISC_DVI) | (rgb ? MISC_RGB15K : 0);
 }
 
-static int eff_region(void) { return region ? region : bios_region ? bios_region : 1; }
+static int eff_region(void) { return region ? region : cart_in && cart_region ? cart_region : bios_region ? bios_region : 1; }
 
 static void core_write(void)
 {
@@ -256,6 +261,52 @@ static int bios_load(const char *dir)
 	return 1;
 }
 
+// ------------------------------------------------------------ cartridge
+// A Mega Drive cartridge file (.md, .gen: plain big-endian dumps) into the
+// SRAM; up to 3 MB, no mappers, no cartridge save RAM.  Its header says
+// where it is from (0x1F0: the letters J U E, or a hex digit of bits
+// 0 Japan, 2 USA, 3 Europe).
+static int is_cart(const char *p)
+{
+	const char *e = strrchr(p, '.');
+	return e && (!strcasecmp(e, ".md") || !strcasecmp(e, ".gen"));
+}
+
+static int cart_load(const char *path)
+{
+	FIL f; UINT n;
+	if (f_open(&f, path, FA_READ) != FR_OK) { strlcpy_(status_msg, "Can't open the file", sizeof(status_msg)); return 0; }
+	uint32_t size = f_size(&f), a = 0;
+	if (size > CART_MAX) { f_close(&f); strlcpy_(status_msg, "ROM too big (3 MB max)", sizeof(status_msg)); return 0; }
+	cart_region = 0;
+	while (a < size) {
+		if (f_read(&f, scratch, 2048, &n) != FR_OK || !n) break;
+		if (a == 0 && n > 0x1F2) {
+			uint8_t j = 0, u = 0, e = 0;
+			for (int i = 0; i < 3; i++) {
+				uint8_t c = scratch[0x1F0 + i];
+				if (c == 'J') j = 1; else if (c == 'U') u = 1; else if (c == 'E') e = 1;
+				else if (i == 0 && ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
+					uint8_t v = c <= '9' ? c - '0' : c - 'A' + 10;
+					if (c != 'E' ) { j = v & 1; u = (v >> 2) & 1; e = (v >> 3) & 1; }
+				}
+			}
+			cart_region = u ? 1 : j ? 3 : e ? 2 : 0;
+		}
+		if (n & 1) scratch[n++] = 0xFF;
+		for (UINT i = 0; i < n; i += 2) tst_wr(CART_ADDR + a + i, (scratch[i] << 8) | scratch[i + 1]);
+		a += n;
+	}
+	f_close(&f);
+	if (a < size || size < 0x200) { strlcpy_(status_msg, "Read error", sizeof(status_msg)); return 0; }
+	uint32_t m = 0x2000;
+	while (m < size) m <<= 1;
+	CART_CFG = (1u << 23) | (((m - 1) >> 13) & 0x1FF);
+	cart_in = 1;
+	printf_("cart: %s, %u KB, region %u\n", path, (unsigned)(size >> 10), cart_region);
+	return 1;
+}
+
 // ------------------------------------------------------------ starting
 static void folder_of(const char *path, char *out, int n)
 {
@@ -276,12 +327,17 @@ static int console_start(const char *disc)
 	cfg_shadow = (cfg_shadow & ~CC_RUN) | CC_COLD;
 	core_write();
 	folder_of(disc ? disc : "", dir, sizeof(dir));
-	if (!bios_load(disc ? dir : "")) return 0;
+	cart_in = 0;
+	CART_CFG = 0;
+	int cart = disc && is_cart(disc);
+	// (a cartridge runs without the Mega CD's BIOS too)
+	if (!bios_load(disc ? dir : "") && !cart) return 0;
 	brm_load();
 	// the main CPU's work RAM and the PRG-RAM start clear
 	for (uint32_t a = 0; a < 0x10000; a += 2) tst_wr(WORK_ADDR + a, 0);
 	mcd_unload();
-	if (disc && !mcd_load(disc, &why)) strlcpy_(status_msg, why, sizeof(status_msg));
+	if (cart) { status_msg[0] = 0; if (!cart_load(disc)) return 0; }
+	else if (disc && !mcd_load(disc, &why)) strlcpy_(status_msg, why, sizeof(status_msg));
 	mcd_reset();
 	core_write();
 	delay_ms(10);                      // the video RAM is cleared meanwhile
@@ -314,7 +370,7 @@ static int disc_insert(const char *path)
 	const char *why = 0;
 	folder_of(path, a, sizeof(a));
 	folder_of(disc_path, b, sizeof(b));
-	if (running && disc_path[0] && !strcmp(a, b)) {
+	if (running && !cart_in && !is_cart(path) && disc_path[0] && !strcmp(a, b)) {
 		if (!mcd_load(path, &why)) { strlcpy_(status_msg, why, sizeof(status_msg)); return 0; }
 		return 1;
 	}
@@ -387,7 +443,7 @@ static void win_load(const char *key, int mode)
 		if (fi.fattrib & (AM_HID | AM_SYS)) continue;
 		int dir = (fi.fattrib & AM_DIR) != 0;
 		const char *ext = strrchr(fi.fname, '.');
-		int match = ext && !strcasecmp(ext, ".cue");
+		int match = ext && (!strcasecmp(ext, ".cue") || !strcasecmp(ext, ".md") || !strcasecmp(ext, ".gen"));
 		if (!dir && !match) continue;
 		win_add(dir ? 1 : 2, fi.fname);
 	}
@@ -453,9 +509,9 @@ static void draw_menu(void)
 		for (int i = 0; i < MAIN_ITEMS; i++) {
 			int sel = i == menu_sel, l = 1 + i;
 			switch (i) {
-			case MI_DISC:     { const char *g = disc_path[0] && mcd_loaded() ? basename_(disc_path) : "none";
-			                    osd_item(l, IC_CD, "Disc", sel ? scrolled(g, 23) : g, sel, 0); break; }
-			case MI_EJECT:    osd_item(l, IC_EJECT, "Eject disc", 0, sel, 0); break;
+			case MI_DISC:     { const char *g = disc_path[0] && (mcd_loaded() || cart_in) ? basename_(disc_path) : "none";
+			                    osd_item(l, cart_in ? IC_KICK : IC_CD, cart_in ? "Cartridge" : "Disc", sel ? scrolled(g, 23) : g, sel, 0); break; }
+			case MI_EJECT:    osd_item(l, IC_EJECT, cart_in ? "Remove cartridge" : "Eject disc", 0, sel, 0); break;
 			case MI_RESET:    osd_item(l, IC_RESET, "Reset console", 0, sel, 0); break;
 			case MI_CTRL:     osd_item(l, IC_JOYSTICK, "Controls", "pads", sel, 0); break;
 			case MI_REGION:   if (!region) { snprintf_(v, sizeof(v), "Auto: %s", region_names[eff_region()]); osd_item(l, IC_MACHINE, "Region", v, sel, 1); }
@@ -469,7 +525,7 @@ static void draw_menu(void)
 			case MI_TIMING:   osd_item(l, IC_VIDEO, "HDMI video", hdmi720 ? "720p (VGA off)" : "480p", sel, 1); break;
 			case MI_VGA:      { int rgb = vga_mode == 2 || (vga_mode == 0 && next_rgb == 1);
 			                    osd_item(l, IC_VIDEO, "VGA", vga_mode == 1 ? "31 kHz" : vga_mode == 2 ? "15 kHz RGB" : rgb ? "as Next: RGB" : "as Next: 31 kHz", sel, 1); break; }
-			case MI_AUTO:     osd_item(l, IC_CD, "Start last disc", autoload ? "yes" : "no", sel, 1); break;
+			case MI_AUTO:     osd_item(l, IC_CD, "Start last game", autoload ? "yes" : "no", sel, 1); break;
 			case MI_EXIT:     osd_item(l, IC_EXIT, "Exit menu", 0, sel, 0); break;
 			}
 		}
@@ -477,7 +533,7 @@ static void draw_menu(void)
 		if (!sd_mounted) draw_footer("No SD card / FAT32", 1);
 		else if (status_msg[0]) draw_footer(status_msg, 1);
 		else if (!running) draw_footer("Put boot.rom in /megacd", 1);
-		else if (!mcd_loaded()) draw_footer("Choose a disc (.cue)", 0);
+		else if (!mcd_loaded() && !cart_in) draw_footer("Choose a disc or cartridge", 0);
 		else if (menu_sel >= MI_REGION && menu_sel <= MI_AUTO) draw_footer("\x1e \x1f change   Esc close", 0);
 		else draw_footer("Enter select   Esc close", 0);
 	}
@@ -494,7 +550,7 @@ static void draw_menu(void)
 		draw_footer(menu_sel == CI_BACK ? "Enter select   Esc back" : "\x1e \x1f change   Esc back", 0);
 	}
 	else {
-		draw_title("Choose a disc");
+		draw_title("Choose a game");
 		for (int i = 0; i < 13; i++) {
 			int n = menu_top + i;
 			if (i >= wn) break;
@@ -512,8 +568,8 @@ static void draw_menu(void)
 		osd_print(1, v, 0);
 		osd_style(1, ST_DIM);
 		osd_rule(1);
-		if (!file_count) osd_item(3, 0, "No discs here", 0, 0, 0);
-		draw_footer(".cue + .bin disc images", 0);
+		if (!file_count) osd_item(3, 0, "No games here", 0, 0, 0);
+		draw_footer(".cue discs, .md .gen cartridges", 0);
 	}
 	osd_update();
 }
@@ -553,7 +609,11 @@ static __attribute__((noinline)) void menu_key(int k)
 		case MK_LEFT: case MK_RIGHT: case MK_ENTER:
 			switch (menu_sel) {
 			case MI_DISC:   if (k == MK_ENTER || k == MK_RIGHT) open_files(); break;
-			case MI_EJECT:  if (k == MK_ENTER) { mcd_unload(); disc_path[0] = 0; cfg_save(); } break;
+			case MI_EJECT:  if (k == MK_ENTER) {
+			                    int was_cart = cart_in;
+			                    mcd_unload(); disc_path[0] = 0; cfg_save();
+			                    if (was_cart) console_start(0);        // back to the Mega CD's own screen
+			                } break;
 			case MI_RESET:  if (k == MK_ENTER) {
 			                    if (running) { console_reset(); menu_close(); return; }
 			                    console_start(disc_path[0] ? disc_path : 0);
@@ -624,7 +684,7 @@ static __attribute__((noinline)) void menu_key(int k)
 				status_msg[0] = 0;
 				int ok = disc_insert(path);
 				menu_mode = M_MAIN; menu_sel = MI_DISC;
-				if (ok && mcd_loaded()) {
+				if (ok && (mcd_loaded() || cart_in)) {
 					strlcpy_(disc_path, path, sizeof(disc_path));
 					cfg_save();
 					menu_close();
@@ -707,7 +767,7 @@ int main(void)
 
 	// the console starts with the last disc (or none: the BIOS's own screen)
 	int ok = sd_mounted && console_start(autoload && disc_path[0] ? disc_path : 0);
-	if (!ok || !mcd_loaded()) menu_open();
+	if (!ok || !(mcd_loaded() || cart_in)) menu_open();
 
 	uint16_t pad_prev = 0;
 	for (;;) {

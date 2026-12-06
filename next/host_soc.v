@@ -107,7 +107,7 @@ module host_soc #(
 	// [2:0] A [5:3] B [8:6] X [11:9] Y [14:12] L [17:15] R [20:18] Select
 	// [23:21] Start; each picks a pad button: 0 B (fire 1), 1 C (fire 2),
 	// 2 A, 3 X, 4 Y, 5 Z, 6 Start, 7 Mode
-	output reg [23:0] pad_map = 24'hDEB881,
+	output reg [23:0] pad_map = 24'd0,          // NEXTMegaCD: the cartridge settings (megacdnext_core.v)
 	// SNESNext 0.18: MSU-1 (msu1.v and the core's audio player)
 	//   0x2A W  msu_cmd (toggles msu_cmd_t)   R  msu_r0: events and settings
 	//   0x2B W  msu_aw  (toggles msu_aw_t)    R  msu_r1: the data port offset
@@ -187,7 +187,7 @@ picorv32 #(
 	.ENABLE_COUNTERS64 (0),
 	.ENABLE_REGS_16_31 (1),
 	.ENABLE_REGS_DUALPORT(1),
-	.BARREL_SHIFTER    (1),
+	.BARREL_SHIFTER    (0),          // NEXTMegaCD 0.11: shifts a bit at a time (room for the VDP)
 	.ENABLE_MUL        (0),
 	.ENABLE_FAST_MUL   (1),          // SNESNext 0.18: the multiplier in DSP blocks (frees ~250 LUTs for MSU-1)
 	.ENABLE_DIV        (0),          // NEXTMegaCD: divisions in software (fw/lib.c), 370 LUTs saved

@@ -43,7 +43,7 @@ set rtl $root/rtl
 read_vhdl $rtl/next_ram.vhd
 read_vhdl -vhdl2008 [list \
 	$rtl/CEGen.vhd \
-	$rtl/GEN/vdp_common.vhd $rtl/GEN/vdp.vhd \
+	$rtl/GEN/vdp_common.vhd $rtl/GEN/vdp.vhd $rtl/GEN/CART.vhd \
 	$rtl/GEN/T80/T80_ALU.vhd $rtl/GEN/T80/T80_MCode.vhd $rtl/GEN/T80/T80_Reg.vhd $rtl/GEN/T80/T80.vhd \
 	$rtl/GEN/T80/T80pa.vhd \
 	$rtl/MCD/ASIC_PKG.vhd $rtl/MCD/ASIC.vhd $rtl/MCD/CDC.vhd $rtl/MCD/CDDA.vhd $rtl/MCD/PCM.vhd \
