@@ -164,3 +164,23 @@ void snprintf_(char *dst, size_t n, const char *fmt, ...)
 	va_end(ap);
 	if (n) *b.p = 0;
 }
+
+// NEXTMegaCD: the control CPU has no divider (host_soc.v, to fit the
+// FPGA): the compiler's division calls, shift-and-subtract
+unsigned __udivsi3(unsigned n, unsigned d)
+{
+	unsigned q = 0, r = 0;
+	if (!d) return ~0u;
+	for (int i = 31; i >= 0; i--) {
+		r = (r << 1) | ((n >> i) & 1);
+		if (r >= d) { r -= d; q |= 1u << i; }
+	}
+	return q;
+}
+unsigned __umodsi3(unsigned n, unsigned d) { return n - __udivsi3(n, d) * d; }
+int __divsi3(int n, int d)
+{
+	unsigned q = __udivsi3(n < 0 ? -(unsigned)n : (unsigned)n, d < 0 ? -(unsigned)d : (unsigned)d);
+	return (n < 0) != (d < 0) ? -(int)q : (int)q;
+}
+int __modsi3(int n, int d) { return n - __divsi3(n, d) * d; }

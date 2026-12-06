@@ -1148,8 +1148,6 @@ wire signed [15:0] FM_right;
 wire signed [15:0] FM_left;
 wire signed [15:0] FM_LPF_right;
 wire signed [15:0] FM_LPF_left;
-wire signed [15:0] SL;
-wire signed [15:0] SR;
 
 jt12 fm
 (
@@ -1192,18 +1190,16 @@ wire signed [15:0] fm_select_r = ((LPF_MODE == 2'b01) ? FM_LPF_right : fm_adjust
 
 wire signed [10:0] psg_adjust = PSG_SND - (PSG_SND >>> 5);
 
-jt12_genmix genmix
-(
-	.rst(reset),
-	.clk(MCLK),
-	.fm_left(fm_select_l),
-	.fm_right(fm_select_r),
-	.psg_snd(psg_adjust),
-	.fm_en(ENABLE_FM),
-	.psg_en(ENABLE_PSG),
-	.snd_left(SL),
-	.snd_right(SR)
-);
+// NEXTMegaCD: the FM and PSG summed at the master clock (the PSG as
+// jt12_fm_uprate weighs it) instead of jt12_genmix's interpolating
+// up-sampler (about 950 LUTs the KS3's FPGA does not have).  The output is
+// taken at 48 kHz anyway.
+wire signed [11:0] psg0 = ENABLE_PSG ? {psg_adjust[10], psg_adjust} : 12'sd0;
+reg  signed [15:0] SL, SR;
+always @(posedge MCLK) begin
+	SL <= (ENABLE_FM ? fm_select_l : 16'sd0) + {psg0[11], psg0, 3'b0};
+	SR <= (ENABLE_FM ? fm_select_r : 16'sd0) + {psg0[11], psg0, 3'b0};
+end
 
 reg [15:0] mix_l, mix_r;
 always @(posedge MCLK) begin

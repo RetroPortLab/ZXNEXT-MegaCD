@@ -3,7 +3,7 @@
 CC      := clang
 LD      := ld.lld
 OBJCOPY := llvm-objcopy
-TARGET  := --target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32
+TARGET  := --target=riscv32-unknown-elf -march=rv32ic_zmmul -mabi=ilp32
 CFLAGS  := $(TARGET) -Oz -ffreestanding -fno-common -fno-strict-aliasing -ffunction-sections -fdata-sections \
            $(EXTRA) -Wall -Wno-unused-function -Wno-initializer-overrides -Wno-empty-body -I. -Ifatfs -Iinclude
 SRCS    := main.c mcd.c lib.c sd.c osd.c input.c fatfs/ff.c fatfs/ffunicode.c
@@ -31,6 +31,8 @@ $(B)/start.o: start.S
 
 $(B)/fw.elf: $(OBJS) $(LDS)
 	$(LD) -T $(LDS) --gc-sections -o $@ $(OBJS)
+	@e=$$(llvm-nm $@ | sed -n 's/ [A-Za-z] __bss_end$$//p'); t=$$(llvm-nm $@ | sed -n 's/ [A-Za-z] __stack_top$$//p'); \
+	if [ $$((0x$$t - 0x$$e)) -lt 1408 ]; then echo "firmware too big: $$((0x$$t - 0x$$e)) bytes left for the stack (1408 needed)"; rm -f $@; exit 1; fi
 
 $(B)/fw.bin: $(B)/fw.elf
 	$(OBJCOPY) -O binary $< $@

@@ -9,12 +9,12 @@ Port Lab).
 
 ![NEXTMegaCD](assets/core_megacd.png)
 
-> **Status: 0.7, the first builds.** Everything is written, but it has not
+> **Status: 0.8, the first builds.** Everything is written, but it has not
 > been built or run on a Next yet. The big question is whether the whole
 > Mega CD fits the KS3's FPGA (an XC7A35T, which SNESNext already fills to
 > 97 %): two 68000s, the Mega Drive's VDP and sound, and the Mega CD's gate
-> array, CD controller and PCM sound. The first build answers it; see
-> [Fitting the FPGA](#fitting-the-fpga).
+> array, CD controller and PCM sound. The first full synthesis came out 5 % too big; 0.8
+> trims it. See [Fitting the FPGA](#fitting-the-fpga).
 
 ## Contents
 
@@ -127,41 +127,34 @@ two seconds goes back to NextZXOS.
 
 ## Fitting the FPGA
 
-The KS3's XC7A35T has 20,800 LUTs and 50 block RAMs. Rough figures for this
-design, from Yosys runs of MiSTer's code scaled by how SNESNext's parts came
-out in Vivado:
+The KS3's XC7A35T has 20,800 LUTs and 50 block RAMs. The first complete
+synthesis (0.7) came to 21,885 LUTs against 20,800: 5 %
+over. Measured, the big parts were the two 68000s (3,500 each), the Z80
+(1,550), the YM2612 (1,800) and its interpolating mixer (950), the gate
+array (1,500), the control CPU (2,450) and the video (3,850, of which 1,050
+was the line buffer built from LUTs by mistake).
 
-| Part | LUTs (estimate) |
-| --- | --- |
-| Two 68000s (fx68k) | 5,000 - 7,000 |
-| Mega CD gate array (ASIC) | 3,000 - 4,000 |
-| VDP | 3,000 - 3,500 |
-| YM2612, PSG, Z80 | 3,500 - 4,000 |
-| PCM, CD controller, CD audio | 1,500 - 2,000 |
-| Next side: control CPU, video, HDMI, menu | 5,300 |
+0.8 takes out about 2,350:
 
-That is 21,000 to 26,000 against 20,800: it may well not fit as it stands.
-The build writes `vivado\build\utilization_synth_hier.rpt` before it places,
-so even a build that fails to place says exactly how big each part is.
+1. The line buffer in a block RAM, as intended (1,050).
+2. The FM and PSG mixed by a plain sum at the master clock instead of
+   jt12_genmix's up-sampler (950); the sound goes out at 48 kHz anyway.
+3. The control CPU without its hardware divider (370): the firmware divides
+   in software.
 
-What then, in order:
+If more is ever needed: the 15 kHz RGB output and 720p, the Mega Drive's
+unused input devices; and the plan from the start, the Mega CD side on the
+Next's Raspberry Pi Zero.
 
-1. Trims that cost nothing: the control CPU without its divider and barrel
-   shifter, the Mega Drive's unused input devices and audio filters, the
-   cheat engine.
-2. Bigger ones: the 15 kHz RGB output, 720p.
-3. The plan from the start: the Mega Drive in the FPGA and the Mega CD side
-   on the Next's Raspberry Pi Zero, linked over its GPIO.
-
-Block RAM is planned to fit: the word RAM (256 KB) and PCM RAM (64 KB), which
+Block RAM fits easily (26 of 50 in 0.7): the word RAM (256 KB) and PCM RAM (64 KB), which
 MiSTer keeps in block RAM, are in the KS3's SRAM here.
 
 ## Building from source
 
-Double-click `build_all_0.7.bat` (Vivado 2020.2 or newer, the free edition).
+Double-click `build_all_0.8.bat` (Vivado 2020.2 or newer, the free edition).
 It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 (a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
-`release\NEXTMegaCD_0.7.zip`.
+`release\NEXTMegaCD_0.8.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
 need clang and ld.lld: `make -C fw`.

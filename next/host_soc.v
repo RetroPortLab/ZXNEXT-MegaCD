@@ -190,7 +190,7 @@ picorv32 #(
 	.BARREL_SHIFTER    (1),
 	.ENABLE_MUL        (0),
 	.ENABLE_FAST_MUL   (1),          // SNESNext 0.18: the multiplier in DSP blocks (frees ~250 LUTs for MSU-1)
-	.ENABLE_DIV        (1),
+	.ENABLE_DIV        (0),          // NEXTMegaCD: divisions in software (fw/lib.c), 370 LUTs saved
 	.CATCH_MISALIGN    (0),
 	.CATCH_ILLINSN     (0),
 	.PROGADDR_RESET    (32'h0000_0000),

@@ -89,6 +89,11 @@ reg         vfirst = 0;        // the next line start is the frame's first pictu
 wire        vstart  = ce_pix && !vbl_in && vbl_d;
 wire        lstart  = ce_pix && !hbl_in && !vbl_in && (hbl_d || vbl_d);
 wire  [1:0] lin_new = (vfirst || vstart) ? 2'd0 : lin + 2'd1;
+// (one write port, so the buffer is a block RAM: 0.7 wrote it from two
+// places and Vivado made it of 1,000 LUTs)
+wire        lb_we = lstart || (ce_pix && !hbl_in && !vbl_in && xin != 10'd512);
+wire [10:0] lb_wa = lstart ? {lin_new, 9'd0} : {lin, xin[8:0]};
+always @(posedge clk_sys) if (lb_we) lbuf[lb_wa] <= {r_in, g_in, b_in};
 always @(posedge clk_sys) begin
 	hs_d  <= hs_in;
 	fclk  <= fclk + 1'd1;
@@ -99,16 +104,12 @@ always @(posedge clk_sys) begin
 		pix_hold <= (hbl_in | vbl_in) ? 12'd0 : {r_in, g_in, b_in};
 	end
 	if (lstart) begin                          // a line's first pixel
-		lbuf[{lin_new, 9'd0}] <= {r_in, g_in, b_in};
 		lin    <= lin_new;
 		h40_l[lin_new] <= h40_in;
 		xin    <= 10'd1;
 		vfirst <= 0;
 	end
-	else if (ce_pix && !hbl_in && !vbl_in && xin != 10'd512) begin
-		lbuf[{lin, xin[8:0]}] <= {r_in, g_in, b_in};
-		xin <= xin + 1'd1;
-	end
+	else if (ce_pix && !hbl_in && !vbl_in && xin != 10'd512) xin <= xin + 1'd1;
 	if (vstart) begin                          // the frame's picture starts
 		if (!lstart) vfirst <= 1;
 		f_prev <= fclk; n_prev <= fl_n[31:22];
