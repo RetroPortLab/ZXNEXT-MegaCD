@@ -370,7 +370,7 @@ always @(posedge clk) begin
 	cd_dat_wr  <= 0;
 	cd_stat_wr <= 0;
 	brm_dirty_clr <= 0;
-	if (brm_we) brm_a <= brm_a + 11'd1;
+	if (brm_we) brm_a <= brm_a + 13'd1;
 	brm_we <= 0;
 	cd_old <= {cd_reset, cd_dat_req, cd_dout_send, cd_comm_send};
 	if (cd_comm_send & ~cd_old[0])      begin cd_buf <= cd_comm;          cd_evt <= 8'h00; cd_pend <= 1; end
@@ -525,7 +525,12 @@ always @(posedge clk) begin
 				6'h2B: begin msu_aw <= mem_wdata[17:0]; msu_aw_t <= ~msu_aw_t; end
 				6'h20: begin cd_dat <= mem_wdata[10:0]; cd_dat_wr <= 1; end
 				6'h21: begin cd_stat <= mem_wdata[17:0]; cd_stat_wr <= 1; end
-				6'h26: brm_a <= mem_wdata[10:0];
+				6'h26: brm_a <= mem_wdata[12:0];
+				// (0.14: the Mega CD drive's registers, missing until now: the
+				// drive never answered on the Next, so the BIOS hung)
+				6'h30: begin cdc_d <= mem_wdata[15:0]; cdc_kind <= mem_wdata[17:16]; cdc_wr <= 1; cdc_n <= 4'd8; end
+				6'h31: begin stat_hi <= mem_wdata[7:0]; cdd_dm <= mem_wdata[8]; end
+				6'h32: begin cdd_stat <= {stat_hi, mem_wdata}; cdd_rec <= 1; rec_n <= 4'd8; end
 				6'h27: begin brm_wd <= mem_wdata[7:0]; brm_we <= 1; end
 				6'h13: ak_cs <= mem_wdata[3:0];
 				6'h14: begin ak_din <= mem_wdata[15:0]; ak_wr <= 1; end
@@ -572,8 +577,10 @@ always @(posedge clk) begin
 				6'h23: mem_rdata_io <= cd_buf[31:0];
 				6'h24: mem_rdata_io <= cd_buf[63:32];
 				6'h25: mem_rdata_io <= cd_buf[95:64];
-				6'h27: begin mem_rdata_io <= {24'd0, brm_q}; brm_a <= brm_a + 11'd1; end
+				6'h27: begin mem_rdata_io <= {24'd0, brm_q}; brm_a <= brm_a + 13'd1; end
 				6'h28: begin mem_rdata_io <= {31'd0, brm_dirty}; brm_dirty_clr <= 1; end
+				6'h31: begin mem_rdata_io <= {cmd_new, rst_ev, cdda_ready, 21'd0, cmd_buf[39:32]}; cmd_new <= cmd_in; rst_ev <= rst_in; end
+				6'h32: mem_rdata_io <= cmd_buf[31:0];
 				default: mem_rdata_io <= 32'd0;
 			endcase
 			io_ack <= 1;

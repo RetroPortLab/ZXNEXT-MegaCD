@@ -9,7 +9,7 @@ Port Lab).
 
 ![NEXTMegaCD](assets/core_megacd.png)
 
-> **Status: 0.13, the first builds.** Everything is written, but it has not
+> **Status: 0.14, the first builds.** Everything is written, but it has not
 > been built or run on a Next yet. The big question is whether the whole
 > Mega CD fits the KS3's FPGA (an XC7A35T, which SNESNext already fills to
 > 97 %): two 68000s, the Mega Drive's VDP and sound, and the Mega CD's gate
@@ -154,10 +154,10 @@ MiSTer keeps in block RAM, are in the KS3's SRAM here.
 
 ## Building from source
 
-Double-click `build_all_0.13.bat` (Vivado 2020.2 or newer, the free edition).
+Double-click `build_all_0.14.bat` (Vivado 2020.2 or newer, the free edition).
 It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 (a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
-`release\NEXTMegaCD_0.13.zip`.
+`release\NEXTMegaCD_0.14.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
 need clang and ld.lld: `make -C fw`.
