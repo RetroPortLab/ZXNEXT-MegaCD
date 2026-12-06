@@ -293,7 +293,10 @@ void mcd_reset(void)
 	lba = 0;
 	scan_off = 0;
 	is_data = 1;
-	status = loaded ? CD_STAT_STOP : CD_STAT_NO_DISC;
+	// (0.13: STOP, as MiSTer's cdd_t::Reset, disc or not: the BIOS checks for
+	// an all-zero STOP status after its reset, and 0.12's NO_DISC here made it
+	// give up on the drive.  update() turns it into NO_DISC 10 ticks later.)
+	status = CD_STAT_STOP;
 	audio_off = 0;
 	memset(stat, 0, sizeof(stat));
 	stat[9] = 0xF;

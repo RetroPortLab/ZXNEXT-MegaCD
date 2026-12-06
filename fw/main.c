@@ -12,8 +12,8 @@
 #include "fatfs/ff.h"
 #include "mcd.h"
 
-#define VERSION "NEXTMegaCD 0.12"
-#define MACHINE "Mega Drive + Mega CD"
+#define VERSION "NEXTMegaCD 0.13"
+#define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
 #define VID_DBG1    REG(0x1D)   // {console lines per frame [30:21], master clocks per frame [20:0]}
@@ -547,9 +547,10 @@ static void draw_title(const char *page)
 {
 	char line[40];
 	snprintf_(line, sizeof(line), " %s", page ? page : VERSION);
-	int n = strlen(line);
-	while (n < OSD_COLS - 21) line[n++] = ' ';
-	strlcpy_(line + n, MACHINE, sizeof(line) - n);
+	int n = strlen(line), at = OSD_COLS - (int)strlen(MACHINE) - 1;
+	// (0.13: the machine's name right-aligned, with a space at least; 0.12's
+	// fixed column ran the version into it)
+	if (n < at) { while (n < at) line[n++] = ' '; line[n] = 0; strlcat_(line, MACHINE, sizeof(line)); }
 	osd_print(0, line, 0);
 	osd_style(0, ST_TITLE);
 }

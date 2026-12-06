@@ -466,6 +466,19 @@ wire        pcm_rdy;
 
 wire [15:0] MCD_PCM_SL, MCD_PCM_SR, MCD_CDDA_SL, MCD_CDDA_SR;
 
+// (simulation: the drive played by the host program instead, fw/mcd.c
+// compiled for the PC; see the testbench)
+`ifdef SIM_EXT_CDD
+wire [39:0] cdd_stat_m = tb.h_stat;
+wire        cdd_rec_m = tb.h_rec, cdd_dm_m = tb.h_dm, cdc_wr_m = tb.h_cdc_wr;
+wire  [1:0] cdc_kind_m = tb.h_cdc_kind;
+wire [15:0] cdc_d_m = tb.h_cdc_d;
+`else
+wire [39:0] cdd_stat_m = cdd_stat;
+wire        cdd_rec_m = cdd_rec, cdd_dm_m = cdd_dm, cdc_wr_m = cdc_wr;
+wire  [1:0] cdc_kind_m = cdc_kind;
+wire [15:0] cdc_d_m = cdc_d;
+`endif
 MCD MCD
 (
 	.RST_N       (rst_n),
@@ -528,16 +541,16 @@ MCD MCD
 	.BRAM_DO     (BRAM_DO),
 	.BRAM_WE     (BRAM_WE),
 
-	.CDD_STAT    (cdd_stat),
+	.CDD_STAT    (cdd_stat_m),
 	.CDD_COMM    (cdd_comm),
 	.CDD_SEND    (cdd_send),
-	.CDD_REC     (cdd_rec),
-	.CDD_DM      (cdd_dm),
+	.CDD_REC     (cdd_rec_m),
+	.CDD_DM      (cdd_dm_m),
 
-	.CDC_DATA    (cdc_d),
-	.CDC_DAT_WR  (cdc_wr & (cdc_kind == 2'd1 || cdc_kind == 2'd2)),
-	.CDC_SC_WR   (cdc_wr & (cdc_kind == 2'd3)),
-	.CDC_CDDA_WR (cdc_wr & (cdc_kind == 2'd2)),
+	.CDC_DATA    (cdc_d_m),
+	.CDC_DAT_WR  (cdc_wr_m & (cdc_kind_m == 2'd1 || cdc_kind_m == 2'd2)),
+	.CDC_SC_WR   (cdc_wr_m & (cdc_kind_m == 2'd3)),
+	.CDC_CDDA_WR (cdc_wr_m & (cdc_kind_m == 2'd2)),
 	.CDDA_WR_READY(cdda_ready),
 
 	.PCM_SL      (MCD_PCM_SL),
