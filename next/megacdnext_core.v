@@ -228,7 +228,11 @@ assign uart_tx = md_en ? joy_p7 : soc_uart_tx;
 
 // ------------------------------------------------------------------ settings
 reg [31:0] cfg = 0;
+`ifdef SIM_CFG
+always @(posedge clk_sys) cfg <= `SIM_CFG;      // (simulation: the console run without the firmware)
+`else
 always @(posedge clk_sys) cfg <= core_cfg;
+`endif
 wire run   = cfg[16];
 wire cold  = cfg[17];
 wire pal   = cfg[18];

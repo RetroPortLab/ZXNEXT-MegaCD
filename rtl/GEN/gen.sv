@@ -149,9 +149,12 @@ wire M68K_CLKEN = M68K_CLKENp;
 reg  M68K_CLKENp, M68K_CLKENn;
 reg  Z80_CLKENp, Z80_CLKENn;
 
+// (NEXTMegaCD: the counters at module level: declared in the block with an
+// initial value, Vivado asks whether they are static, and a simulator may
+// set them to 0 each time the block runs)
+reg [3:0] VCLKCNT = 0;
+reg [3:0] ZCLKCNT = 0;
 always @(negedge MCLK) begin
-	reg [3:0] VCLKCNT = 0;
-	reg [3:0] ZCLKCNT = 0;
 
 	if(~RESET_N | LOADING) begin
 		VCLKCNT <= 0;
