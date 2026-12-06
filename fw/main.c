@@ -12,7 +12,7 @@
 #include "fatfs/ff.h"
 #include "mcd.h"
 
-#define VERSION "NEXTMegaCD 0.14"
+#define VERSION "NEXTMegaCD 0.15"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -35,6 +35,8 @@
 #define CC_YM3438   (1u << 25)
 #define CC_CRAMDOT  (1u << 26)
 #define CC_RAMCART  (1u << 27)
+#define CC_AFILT(x) ((uint32_t)(x) << 28)   // audio low-pass: 0 off, 1 soft, 2 Model 1-like
+#define CC_BOOST(x) ((uint32_t)(x) << 30)   // audio: x1, x2, x4
 
 // SRAM (byte addresses)
 #define BIOS_ADDR   0x000000u
@@ -68,6 +70,12 @@ static uint8_t sprlimit;         // more sprites a line than the real console (l
 static uint8_t ym3438;           // FM chip: YM3438 (Mega Drive 2) instead of YM2612
 static uint8_t cramdots;         // the real VDP's dots when the palette is written mid-line
 static uint8_t ramcart;          // backup RAM cartridge (128 KB) fitted
+static uint8_t border;           // the VDP's border shown
+static uint8_t blend;            // composite blend: each pixel mixed with the one before
+static uint8_t narrow;           // H32 games at H40's pixel width (as a TV), not stretched
+static uint8_t sharp;            // 720p whole pixels
+static uint8_t afilt;            // audio low-pass 0..2
+static uint8_t aboost;           // audio boost 0..2
 
 static uint32_t cfg_shadow;      // core_cfg
 static int running;              // the BIOS is loaded and the console runs
@@ -80,16 +88,24 @@ static const char *cfg_name(void) { return "/megacd/nextmegacd.cfg"; }
 static int atoi_(const char *v) { int n = 0; while (*v >= '0' && *v <= '9') n = n * 10 + *v++ - '0'; return n; }
 static const char *const region_cfg[4] = { "auto", "usa", "europe", "japan" };
 
+// the plain number settings, saved and read by one table
+static const struct { const char *key; uint8_t *v; uint8_t max; } cfg_num[] = {
+	{ "mdpads", &mdpad, 1 }, { "pad3", &pad3, 1 }, { "joyswap", &joyswap, 1 }, { "scanlines", &scanlines, 3 },
+	{ "hdmi_audio", &hdmi_audio, 1 }, { "autoload", &autoload, 1 }, { "cram_dots", &cramdots, 1 },
+	{ "ram_cart", &ramcart, 1 }, { "border", &border, 1 }, { "blend", &blend, 1 }, { "h32_narrow", &narrow, 1 },
+	{ "sharp", &sharp, 1 }, { "audio_filter", &afilt, 2 }, { "audio_boost", &aboost, 2 },
+};
+#define CFG_NUMS (sizeof(cfg_num) / sizeof(cfg_num[0]))
+
 static void cfg_save(void)
 {
 	FIL f; UINT n; char *line = (char *)scratch + 2048;
 	if (f_open(&f, cfg_name(), FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return;
-	snprintf_(line, 1000, "disc=%s\nmdpads=%u\npad3=%u\njoyswap=%u\nregion=%s\nscanlines=%u\naspect=%s\n"
-	                      "hdmi_audio=%u\nhdmi_video=%s\nvga=%s\nautoload=%u\nsprite_limit=%s\nfm_chip=%s\ncram_dots=%u\nram_cart=%u\n",
-	          disc_path, mdpad, pad3, joyswap, region_cfg[region & 3], scanlines,
-	          aspect43 ? "4:3" : "wide", hdmi_audio, hdmi720 ? "720p" : "480p",
-	          vga_mode == 1 ? "31k" : vga_mode == 2 ? "15k" : "auto", autoload,
-	          sprlimit ? "high" : "normal", ym3438 ? "ym3438" : "ym2612", cramdots, ramcart);
+	snprintf_(line, 1000, "disc=%s\nregion=%s\naspect=%s\nhdmi_video=%s\nvga=%s\nsprite_limit=%s\nfm_chip=%s\n",
+	          disc_path, region_cfg[region & 3], aspect43 ? "4:3" : "wide", hdmi720 ? "720p" : "480p",
+	          vga_mode == 1 ? "31k" : vga_mode == 2 ? "15k" : "auto",
+	          sprlimit ? "high" : "normal", ym3438 ? "ym3438" : "ym2612");
+	for (unsigned i = 0; i < CFG_NUMS; i++) { int l = strlen(line); snprintf_(line + l, 1000 - l, "%s=%u\n", cfg_num[i].key, *cfg_num[i].v); }
 	f_write(&f, line, strlen(line), &n);
 	f_close(&f);
 }
@@ -133,20 +149,13 @@ static __attribute__((noinline)) void cfg_load(void)
 		if (v) {
 			*v++ = 0;
 			if (!strcmp(l, "disc")) strlcpy_(disc_path, v, sizeof(disc_path));
-			else if (!strcmp(l, "mdpads")) mdpad = v[0] == '1';
-			else if (!strcmp(l, "pad3")) pad3 = v[0] == '1';
-			else if (!strcmp(l, "joyswap")) joyswap = v[0] == '1';
 			else if (!strcmp(l, "region")) { for (int i = 0; i < 4; i++) if (!strcmp(v, region_cfg[i])) region = i; }
-			else if (!strcmp(l, "scanlines")) scanlines = atoi_(v) & 3;
 			else if (!strcmp(l, "aspect")) aspect43 = v[0] == '4';
-			else if (!strcmp(l, "hdmi_audio")) hdmi_audio = v[0] != '0';
 			else if (!strcmp(l, "hdmi_video")) hdmi720 = !strcmp(v, "720p");
 			else if (!strcmp(l, "vga")) vga_mode = !strcmp(v, "31k") ? 1 : !strcmp(v, "15k") ? 2 : 0;
-			else if (!strcmp(l, "autoload")) autoload = v[0] != '0';
 			else if (!strcmp(l, "sprite_limit")) sprlimit = v[0] == 'h';
 			else if (!strcmp(l, "fm_chip")) ym3438 = !strcmp(v, "ym3438");
-			else if (!strcmp(l, "cram_dots")) cramdots = v[0] == '1';
-			else if (!strcmp(l, "ram_cart")) ramcart = v[0] == '1';
+			else for (unsigned i = 0; i < CFG_NUMS; i++) if (!strcmp(l, cfg_num[i].key)) { int x = atoi_(v); *cfg_num[i].v = x > cfg_num[i].max ? cfg_num[i].max : x; }
 		}
 		if (!e) break;
 		l = e + 1;
@@ -156,7 +165,7 @@ static __attribute__((noinline)) void cfg_load(void)
 // ------------------------------------------------------------ core control
 static void set_video(void)
 {
-	VIDEO = (scanlines & 3) | (aspect43 << 3) | ((uint32_t)hdmi720 << 14);
+	VIDEO = (scanlines & 3) | (aspect43 << 3) | (sharp << 4) | (narrow << 5) | (blend << 6) | (border << 7) | ((uint32_t)hdmi720 << 14);
 	int rgb = vga_mode == 2 || (vga_mode == 0 && next_rgb == 1);
 	MISC  = (hdmi_audio ? 0 : MISC_DVI) | (rgb ? MISC_RGB15K : 0);
 }
@@ -165,7 +174,8 @@ static int eff_region(void) { return region ? region : cart_in && cart_region ? 
 
 static void core_write(void)
 {
-	uint32_t c = cfg_shadow & ~(CC_MDPAD | CC_SWAP | CC_PADS_OFF | CC_PAL | CC_EXPORT | CC_J3BUT | CC_SPRLIM | CC_YM3438 | CC_CRAMDOT | CC_RAMCART);
+	uint32_t c = cfg_shadow & ~(CC_MDPAD | CC_SWAP | CC_PADS_OFF | CC_PAL | CC_EXPORT | CC_J3BUT | CC_SPRLIM | CC_YM3438 | CC_CRAMDOT | CC_RAMCART | CC_AFILT(3) | CC_BOOST(3));
+	c |= CC_AFILT(afilt) | CC_BOOST(aboost);
 	if (sprlimit) c |= CC_SPRLIM;
 	if (ym3438)   c |= CC_YM3438;
 	if (cramdots) c |= CC_CRAMDOT;
@@ -291,11 +301,14 @@ static void brm_poll(void)
 // cd_bios.rom in the disc's folder, else /megacd/boot.rom (MiSTer's names);
 // loaded big-endian into the SRAM as the 68000 reads it.  Its header gives
 // the region (0x1F0: J, U, E).
+// (path buffers shared: disc_insert's two are free again by the time
+// console_start and bios_file use them)
+static char tmp_a[128], tmp_b[PATH_LEN];
 static int bios_file(const char *dir, FIL *f)
 {
-	static char p[PATH_LEN];
+	char *p = tmp_b;
 	if (dir[0]) {
-		snprintf_(p, sizeof(p), "%s/cd_bios.rom", dir);
+		snprintf_(p, PATH_LEN, "%s/cd_bios.rom", dir);
 		if (f_open(f, p, FA_READ) == FR_OK) return 2;
 	}
 	return f_open(f, "/megacd/boot.rom", FA_READ) == FR_OK;
@@ -382,14 +395,14 @@ static void folder_of(const char *path, char *out, int n)
 // and the disc, then let it run
 static int console_start(const char *disc)
 {
-	static char dir[128];
+	char *dir = tmp_a;
 	const char *why = 0;
 	status_msg[0] = 0;
 	if (running) brm_save();
 	running = 0;
 	cfg_shadow = (cfg_shadow & ~CC_RUN) | CC_COLD;
 	core_write();
-	folder_of(disc ? disc : "", dir, sizeof(dir));
+	folder_of(disc ? disc : "", dir, 128);
 	cart_in = 0;
 	CART_CFG = 0;
 	int cart = disc && is_cart(disc);
@@ -431,10 +444,10 @@ static void console_reset(void)
 // starts the console again with it
 static int disc_insert(const char *path)
 {
-	static char a[128], b[128];
+	char *a = tmp_a, *b = tmp_b;
 	const char *why = 0;
-	folder_of(path, a, sizeof(a));
-	folder_of(disc_path, b, sizeof(b));
+	folder_of(path, a, 128);
+	folder_of(disc_path, b, 128);
 	if (running && !cart_in && !is_cart(path) && disc_path[0] && !strcmp(a, b)) {
 		if (!mcd_load(path, &why)) { strlcpy_(status_msg, why, sizeof(status_msg)); return 0; }
 		return 1;
@@ -528,7 +541,7 @@ static void win_start(const char *name)
 
 // ------------------------------------------------------------ menu
 enum { M_MAIN, M_FILES, M_CTRL, M_OPTS };
-enum { OI_SPR, OI_FM, OI_DOTS, OI_RCART, OI_BACK, OPT_ITEMS };
+enum { OI_SPR, OI_FM, OI_DOTS, OI_RCART, OI_BORDER, OI_BLEND, OI_H32, OI_SHARP, OI_FILT, OI_BOOST, OI_BACK, OPT_ITEMS };
 enum { MI_DISC, MI_EJECT, MI_RESET, MI_CTRL, MI_OPTS, MI_REGION, MI_ASPECT, MI_SCAN, MI_HDMI, MI_TIMING, MI_VGA, MI_AUTO, MI_EXIT, MAIN_ITEMS };
 enum { CI_MDPAD, CI_PAD3, CI_SWAP, CI_BACK, CTRL_ITEMS };
 
@@ -611,8 +624,15 @@ static void draw_menu(void)
 		osd_item(1 + OI_FM,    IC_AUDIO,   "FM chip", ym3438 ? "YM3438 (MD 2)" : "YM2612 (MD 1)", menu_sel == OI_FM, 1);
 		osd_item(1 + OI_DOTS,  IC_VIDEO,   "CRAM dots", cramdots ? "on" : "off", menu_sel == OI_DOTS, 1);
 		osd_item(1 + OI_RCART, IC_RAM,     "Backup RAM cart", ramcart ? "128 KB" : "none", menu_sel == OI_RCART, 1);
+		osd_item(1 + OI_BORDER, IC_VIDEO,  "Border", border ? "on" : "off", menu_sel == OI_BORDER, 1);
+		osd_item(1 + OI_BLEND, IC_VIDEO,   "Composite blend", blend ? "on" : "off", menu_sel == OI_BLEND, 1);
+		osd_item(1 + OI_H32,   IC_VIDEO,   "H32 width", narrow ? "narrow (as TV)" : "stretched", menu_sel == OI_H32, 1);
+		if (!hdmi720) { osd_item(1 + OI_SHARP, IC_VIDEO, "720p scaling", "(720p only)", 0, 0); osd_style(1 + OI_SHARP, ST_DIM); }
+		else osd_item(1 + OI_SHARP, IC_VIDEO, "720p scaling", sharp ? "sharp (whole)" : "smooth", menu_sel == OI_SHARP, 1);
+		osd_item(1 + OI_FILT,  IC_AUDIO,   "Audio filter", afilt == 2 ? "Model 1 (3.6k)" : afilt ? "soft (5k)" : "off", menu_sel == OI_FILT, 1);
+		osd_item(1 + OI_BOOST, IC_AUDIO,   "Audio boost", aboost == 2 ? "x4" : aboost ? "x2" : "off", menu_sel == OI_BOOST, 1);
 		osd_item(1 + OI_BACK,  IC_EXIT,    "Back", 0, menu_sel == OI_BACK, 0);
-		osd_rule(1 + OI_RCART);
+		osd_rule(1 + OI_RCART); osd_rule(1 + OI_SHARP); osd_rule(1 + OI_BOOST);
 		draw_footer(menu_sel == OI_RCART ? "Restarts the console" : menu_sel == OI_BACK ? "Enter select   Esc back" : "\x1e \x1f change   Esc back", 0);
 	}
 	else if (menu_mode == M_CTRL) {
@@ -721,6 +741,12 @@ static __attribute__((noinline)) void menu_key(int k)
 			if (menu_sel == OI_SPR)        { sprlimit = !sprlimit; core_write(); cfg_save(); }
 			else if (menu_sel == OI_FM)    { ym3438 = !ym3438; core_write(); cfg_save(); }
 			else if (menu_sel == OI_DOTS)  { cramdots = !cramdots; core_write(); cfg_save(); }
+			else if (menu_sel == OI_BORDER) { border = !border; set_video(); cfg_save(); }
+			else if (menu_sel == OI_BLEND) { blend = !blend; set_video(); cfg_save(); }
+			else if (menu_sel == OI_H32)   { narrow = !narrow; set_video(); cfg_save(); }
+			else if (menu_sel == OI_SHARP) { if (hdmi720) { sharp = !sharp; set_video(); cfg_save(); } }
+			else if (menu_sel == OI_FILT)  { afilt = (afilt + (k == MK_LEFT ? 2 : 1)) % 3; core_write(); cfg_save(); }
+			else if (menu_sel == OI_BOOST) { aboost = (aboost + (k == MK_LEFT ? 2 : 1)) % 3; core_write(); cfg_save(); }
 			else if (menu_sel == OI_RCART) { ramcart = !ramcart; cfg_save(); if (running) console_start(disc_path[0] ? disc_path : 0); }
 			else if (k == MK_ENTER) { menu_mode = M_MAIN; menu_sel = MI_OPTS; }
 			break;

@@ -339,7 +339,7 @@ gen gen
 	.HS        (vid_hs),
 	.HBL       (vid_hbl),
 	.VBL       (vid_vbl),
-	.BORDER    (1'b0),
+	.BORDER    (video_cfg[7]),
 	.CRAM_DOTS (cfg[26]),
 	.CE_PIX    (vid_ce),
 	.FIELD     (),
@@ -785,8 +785,30 @@ always @(posedge clk_sys) begin
 	al <= {GEN_AUDL[15], GEN_AUDL[15:1]} + {mcd_mix_l[15], mcd_mix_l[15:1]};
 	ar <= {GEN_AUDR[15], GEN_AUDR[15:1]} + {mcd_mix_r[15], mcd_mix_r[15:1]};
 end
-assign pcm_l = al;
-assign pcm_r = ar;
+
+// options: a low-pass (cfg[29:28]: 0 off, 1 soft ~5 kHz, 2 Model 1-like
+// ~3.6 kHz; one pole at 48 kHz) and a boost (cfg[31:30]: x1, x2, x4, saturating)
+reg  signed [17:0] fl = 0, fr = 0;
+wire signed [17:0] xl = {{2{al[15]}}, al}, xr = {{2{ar[15]}}, ar};
+wire signed [17:0] dl = xl - fl, dr = xr - fr;
+always @(posedge clk_sys) if (pcm_ce) begin
+	if (cfg[29])      begin fl <= fl + (dl >>> 2) + (dl >>> 3); fr <= fr + (dr >>> 2) + (dr >>> 3); end
+	else if (cfg[28]) begin fl <= fl + (dl >>> 1); fr <= fr + (dr >>> 1); end
+	else begin fl <= xl; fr <= xr; end
+end
+wire signed [17:0] sl = (cfg[29:28] != 0) ? fl : xl;
+wire signed [17:0] sr = (cfg[29:28] != 0) ? fr : xr;
+function [15:0] boost(input signed [17:0] x, input [1:0] b);
+	reg signed [19:0] y;
+	begin
+		y = b[1] ? {x, 2'b00} : b[0] ? {x[17], x, 1'b0} : {{2{x[17]}}, x};
+		boost = (y > 20'sd32767) ? 16'h7FFF : (y < -20'sd32768) ? 16'h8000 : y[15:0];
+	end
+endfunction
+reg [15:0] ol = 0, orr = 0;
+always @(posedge clk_sys) begin ol <= boost(sl, cfg[31:30]); orr <= boost(sr, cfg[31:30]); end
+assign pcm_l = ol;
+assign pcm_r = orr;
 
 // 48 kHz from 53.8112 MHz (27 x 285/143): add 286, wrap at 320625 (exact)
 reg [18:0] aacc = 0;

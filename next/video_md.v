@@ -40,6 +40,10 @@ module video_md
 	input         dvi_mode,
 	input         aspect43,     // 720p: 896 pixels wide (4:3) instead of 1024
 	input         mode720,      // HDMI as 1280x720p (clk_vid then 74.25 MHz) instead of 720x480p
+	input         sharp,        // 720p: whole pixels (H40 4x, H32 5x, or 4x narrow)
+	input         narrow,       // H32 at H40's pixel width (as a TV shows it), not stretched
+	input         blend,        // each pixel mixed with the one before (composite-like)
+	input         border,       // the VDP shows its border: frame the picture as a TV does
 
 	// OSD (clk_sys port, from the control CPU)
 	input         io_osd,
@@ -160,7 +164,7 @@ reg  [9:0] tn [0:1];
 reg  [1:0] tvalid = 0;
 reg [20:0] f_in_s = 0;
 reg  [9:0] n_in_s = 0;
-reg        fp_s = 0, fc_s = 0, v224_s = 0;
+reg        fp_s = 0, fc_s = 0, v224_s = 0, pal_s = 0, bd_s = 0;
 initial begin tf[0] = 0; tf[1] = 0; tn[0] = 0; tn[1] = 0; end
 
 // T = (F x NUM + carry) / DEN output clocks for the coming frame (restoring
@@ -183,7 +187,12 @@ wire [33:0] dv_try = {dv_rem[31:0], dv_num[32]} - {1'b0, dv_den};
 // comes 2 output lines after that.  (v is set a clock after the lock,
 // with the coming frame's line count and mode: v_tot changes from frame to
 // frame in interlace.)
-wire [9:0] top    = v224_s ? 10'd8 : 10'd0;
+// With the border on, the picture's first line is the border's: top is then
+// negative (lines skipped) to show the middle 240 of NTSC 243 / 259 and PAL
+// 288 / 294 (V28 / V30).
+wire [9:0] top    = !bd_s ? (v224_s ? 10'd8 : 10'd0)
+                  : pal_s ? (v224_s ? -10'd24 : -10'd27)
+                  :         (v224_s ? -10'd2  : -10'd10);
 wire [9:0] k      = m720 ? 10'd3 : 10'd2;
 
 always @(posedge clk_vid) begin
@@ -227,6 +236,7 @@ always @(posedge clk_vid) begin
 		// (the input side's frame values are stable until its next frame)
 		f_in_s <= f_prev; n_in_s <= n_prev;
 		fp_s <= fld_prev; fc_s <= fld_cur; v224_s <= v224_l;
+		pal_s <= n_prev > 10'd290; bd_s <= border;
 		tf[fld_prev] <= f_prev; tn[fld_prev] <= n_prev;
 		tvalid[fld_prev] <= 1'b1;
 		dbg_lock_v <= v; dbg_out_lines <= m_out; m_out <= 0;
@@ -247,7 +257,7 @@ always @(posedge clk_vid) begin
 			if (!(n > 10'd250 && n < 10'd330)) n = 10'd262;   // no sensible frame (or interlace's 525 as one)
 			vt = m720 ? n + {n[8:0], 1'b0} : {n[8:0], 1'b0};
 			n_cur <= n;
-			lr = {1'b0, vt} - {1'b0, k} + (m720 ? {1'b0, top} + {top, 1'b0} : {top, 1'b0}) - 11'd2;
+			lr = {1'b0, vt} - {1'b0, k} + (m720 ? {top[9], top} + {top, 1'b0} : {top, 1'b0}) - 11'd2;
 			v  <= (lr >= {1'b0, vt}) ? lr[9:0] - vt : lr[9:0];
 			dv_num  <= {12'd0, f} * NUM + carry;
 			dv_den  <= {22'd0, DEN};
@@ -272,33 +282,112 @@ always @(posedge clk_vid) begin
 		else v_ok <= 0;                   // the frame lock jumped: blank until line 0
 	end
 end
-wire [10:0] src_s = {1'b0, vq} - {1'b0, top};          // signed: < 0 above the picture
-wire        src_in = !src_s[10] && src_s[9:0] < (v224_s ? 10'd224 : 10'd240);
+wire [10:0] src_s = {1'b0, vq} - {top[9], top};          // signed: < 0 above the picture
+wire        src_in = !src_s[10] && (bd_s ? vq < 10'd240 : src_s[9:0] < (v224_s ? 10'd224 : 10'd240));
 wire  [1:0] src_line = src_s[1:0];
 
-// the pixel: a step of NX/DENX source pixels per output pixel from x = X0.
+// the pixel: a step of NX/DENX source pixels per output pixel from x = X0,
+// SKIP source pixels in (a picture wider than the screen is cropped evenly).
 // H40 (320) and H32 (256) fill the same width: 480p 704 wide (5/11, 4/11),
-// 720p 1024 (5/16, 4/16), 720p 4:3 896 (5/14, 4/14)
-reg         a43 = 0, h40_o = 0;
-always @(posedge clk_vid) begin a43 <= aspect43; h40_o <= h40_l[src_line]; end
-wire [10:0] X0  = m720 ? (a43 ? 11'd192 : 11'd128) : X0_480;
-wire [10:0] XW  = m720 ? (a43 ? 11'd896 : 11'd1024) : 11'd704;
-wire  [4:0] DENX = m720 ? (a43 ? 5'd14 : 5'd16) : 5'd11;
-wire  [4:0] NX   = h40_o ? 5'd5 : 5'd4;
+// 720p 1024 (5/16, 4/16), 720p 4:3 896 (5/14, 4/14); narrow H32 keeps H40's
+// pixel (5/..); sharp 720p is whole pixels (1/4, H32 1/5).  The border adds
+// 27 pixels (H40 347, H32 283).  (The table: /tmp/tab.py in the notes.)
+reg         a43 = 0, h40_o = 0, shp = 0, nar = 0, bdo = 0;
+always @(posedge clk_vid) begin a43 <= aspect43; h40_o <= h40_l[src_line]; shp <= sharp; nar <= narrow; bdo <= bd_s; end
+reg   [4:0] t_nx, t_den, t_skip;
+reg  [10:0] t_x0, t_xw;
+always @* begin
+	case ({shp, a43, m720, bdo, h40_o, nar})
+	6'd0: begin t_nx = 5'd4; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd1: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd78; t_xw = 11'd564; t_skip = 5'd0; end
+	6'd2: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd3: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd4: begin t_nx = 5'd4; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd5: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd48; t_xw = 11'd623; t_skip = 5'd0; end
+	6'd6: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd7: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd8: begin t_nx = 5'd4; t_den = 5'd16; t_x0 = 11'd128; t_xw = 11'd1024; t_skip = 5'd0; end
+	6'd9: begin t_nx = 5'd5; t_den = 5'd16; t_x0 = 11'd230; t_xw = 11'd820; t_skip = 5'd0; end
+	6'd10: begin t_nx = 5'd5; t_den = 5'd16; t_x0 = 11'd128; t_xw = 11'd1024; t_skip = 5'd0; end
+	6'd11: begin t_nx = 5'd5; t_den = 5'd16; t_x0 = 11'd128; t_xw = 11'd1024; t_skip = 5'd0; end
+	6'd12: begin t_nx = 5'd4; t_den = 5'd16; t_x0 = 11'd74; t_xw = 11'd1132; t_skip = 5'd0; end
+	6'd13: begin t_nx = 5'd5; t_den = 5'd16; t_x0 = 11'd187; t_xw = 11'd906; t_skip = 5'd0; end
+	6'd14: begin t_nx = 5'd5; t_den = 5'd16; t_x0 = 11'd84; t_xw = 11'd1111; t_skip = 5'd0; end
+	6'd15: begin t_nx = 5'd5; t_den = 5'd16; t_x0 = 11'd84; t_xw = 11'd1111; t_skip = 5'd0; end
+	6'd16: begin t_nx = 5'd4; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd17: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd78; t_xw = 11'd564; t_skip = 5'd0; end
+	6'd18: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd19: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd20: begin t_nx = 5'd4; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd21: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd48; t_xw = 11'd623; t_skip = 5'd0; end
+	6'd22: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd23: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd24: begin t_nx = 5'd4; t_den = 5'd14; t_x0 = 11'd192; t_xw = 11'd896; t_skip = 5'd0; end
+	6'd25: begin t_nx = 5'd5; t_den = 5'd14; t_x0 = 11'd281; t_xw = 11'd717; t_skip = 5'd0; end
+	6'd26: begin t_nx = 5'd5; t_den = 5'd14; t_x0 = 11'd192; t_xw = 11'd896; t_skip = 5'd0; end
+	6'd27: begin t_nx = 5'd5; t_den = 5'd14; t_x0 = 11'd192; t_xw = 11'd896; t_skip = 5'd0; end
+	6'd28: begin t_nx = 5'd4; t_den = 5'd14; t_x0 = 11'd144; t_xw = 11'd991; t_skip = 5'd0; end
+	6'd29: begin t_nx = 5'd5; t_den = 5'd14; t_x0 = 11'd243; t_xw = 11'd793; t_skip = 5'd0; end
+	6'd30: begin t_nx = 5'd5; t_den = 5'd14; t_x0 = 11'd154; t_xw = 11'd972; t_skip = 5'd0; end
+	6'd31: begin t_nx = 5'd5; t_den = 5'd14; t_x0 = 11'd154; t_xw = 11'd972; t_skip = 5'd0; end
+	6'd32: begin t_nx = 5'd4; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd33: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd78; t_xw = 11'd564; t_skip = 5'd0; end
+	6'd34: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd35: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd36: begin t_nx = 5'd4; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd37: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd48; t_xw = 11'd623; t_skip = 5'd0; end
+	6'd38: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd39: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd40: begin t_nx = 5'd1; t_den = 5'd5; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd0; end
+	6'd41: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd128; t_xw = 11'd1024; t_skip = 5'd0; end
+	6'd42: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd0; end
+	6'd43: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd0; end
+	6'd44: begin t_nx = 5'd1; t_den = 5'd5; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd13; end
+	6'd45: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd74; t_xw = 11'd1132; t_skip = 5'd0; end
+	6'd46: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd13; end
+	6'd47: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd13; end
+	6'd48: begin t_nx = 5'd4; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd49: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd78; t_xw = 11'd564; t_skip = 5'd0; end
+	6'd50: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd51: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	6'd52: begin t_nx = 5'd4; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd53: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd48; t_xw = 11'd623; t_skip = 5'd0; end
+	6'd54: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd55: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd0; t_xw = 11'd720; t_skip = 5'd10; end
+	6'd56: begin t_nx = 5'd1; t_den = 5'd5; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd0; end
+	6'd57: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd128; t_xw = 11'd1024; t_skip = 5'd0; end
+	6'd58: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd0; end
+	6'd59: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd0; end
+	6'd60: begin t_nx = 5'd1; t_den = 5'd5; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd13; end
+	6'd61: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd74; t_xw = 11'd1132; t_skip = 5'd0; end
+	6'd62: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd13; end
+	6'd63: begin t_nx = 5'd1; t_den = 5'd4; t_x0 = 11'd0; t_xw = 11'd1280; t_skip = 5'd13; end
+	default: begin t_nx = 5'd5; t_den = 5'd11; t_x0 = 11'd8; t_xw = 11'd704; t_skip = 5'd0; end
+	endcase
+end
+reg   [4:0] NX = 5'd5, DENX = 5'd11, SKIP = 0;
+reg  [10:0] X0 = 11'd8, XW = 11'd704, X0S = 11'd7;
+always @(posedge clk_vid) begin
+	NX <= t_nx; DENX <= t_den; X0 <= t_x0; XW <= t_xw; SKIP <= t_skip;
+	X0S <= (t_x0 == 11'd0) ? h_len - 1'd1 : t_x0 - 1'd1;
+end
 reg   [4:0] hx = 0;
 reg   [8:0] sx = 0;
 always @(posedge clk_vid) begin
-	if (h == X0 - 1'd1) begin hx <= 0; sx <= 0; end
+	if (h == X0S) begin hx <= 0; sx <= {4'd0, SKIP}; end
 	else if (hx + NX >= DENX) begin hx <= hx + NX - DENX; sx <= sx + 1'd1; end
 	else hx <= hx + NX;
 end
 wire        in_x   = (h >= X0) && (h < X0 + XW);
 wire  [8:0] sample = sx;
 
-reg  [11:0] pix12;
+reg  [11:0] pix12, pprev = 0;
+reg   [8:0] smp_d = 0;
 reg         de0 = 0, hs0 = 0, vs0 = 0, odd0 = 0, pic0 = 0;
 always @(posedge clk_vid) begin
 	pix12 <= lbuf[{src_line, sample}];
+	smp_d <= sample;
+	if (sample != smp_d) pprev <= pix12;   // the source pixel before this one
 	de0  <= (h < H_ACT) && (v < V_ACT);
 	pic0 <= in_x && src_in && v_ok;
 	hs0  <= (h >= H_SS) && (h < H_SE);
@@ -320,10 +409,19 @@ function [7:0] dim(input [7:0] c, input [1:0] s);
 endfunction
 
 reg  [23:0] rgb1;
+reg         bl_s = 0;
+always @(posedge clk_vid) bl_s <= blend;
+// composite blend: the mean of the pixel and the one before, 8 bits
+function [7:0] mix(input [3:0] a, input [3:0] b);
+	reg [4:0] t;
+	begin t = a + b; mix = {t, 3'b000} + {4'd0, t[4:1]}; end
+endfunction
+wire  [7:0] c_r = bl_s ? mix(pix12[11:8], pprev[11:8]) : x8(pix12[11:8]);
+wire  [7:0] c_g = bl_s ? mix(pix12[7:4],  pprev[7:4])  : x8(pix12[7:4]);
+wire  [7:0] c_b = bl_s ? mix(pix12[3:0],  pprev[3:0])  : x8(pix12[3:0]);
 reg         de1 = 0, hs1 = 0, vs1 = 0;
 always @(posedge clk_vid) begin
-	rgb1 <= !(de0 && pic0) ? 24'd0 : odd0 ? {dim(x8(pix12[11:8]), sl_p), dim(x8(pix12[7:4]), sl_p), dim(x8(pix12[3:0]), sl_p)}
-	                            : {x8(pix12[11:8]), x8(pix12[7:4]), x8(pix12[3:0])};
+	rgb1 <= !(de0 && pic0) ? 24'd0 : odd0 ? {dim(c_r, sl_p), dim(c_g, sl_p), dim(c_b, sl_p)} : {c_r, c_g, c_b};
 	de1 <= de0; hs1 <= hs0; vs1 <= vs0;
 end
 
