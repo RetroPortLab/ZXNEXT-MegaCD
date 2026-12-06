@@ -43,9 +43,10 @@ wire code_comp_f = code[96];
 wire code_width  = code[97] && (DATA_WIDTH == 16);
 
 // If MAX_INDEX is changes, these need to be made larger
-wire [INDEX_SIZE-1:0] index, dup_index;
+wire [INDEX_SIZE-1:0] index;
+reg  [INDEX_SIZE-1:0] dup_index;   // (NEXTMegaCD: reg, for Vivado)
 reg [INDEX_SIZE:0] next_index;
-wire found_dup;
+reg  found_dup;
 
 assign index = found_dup ? dup_index : next_index[INDEX_SIZE-1:0];
 
