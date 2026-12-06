@@ -57,10 +57,11 @@ read_verilog -sv [list \
 read_verilog -sv [list $rtl/GEN/fourway.v $rtl/GEN/genesis_lpf.v $rtl/GEN/audio_iir_filter.v]
 
 # the sound chips: jt12 (YM2612) and jt89 (SN76489), the files their .qip lists
+# (as SystemVerilog: jt12_top.v uses its single-number array sizes)
 foreach q {jt12/jt12.qip jt89/jt89.qip} {
 	set fh [open $rtl/GEN/$q r]; set qip [read $fh]; close $fh
 	foreach {- f} [regexp -all -inline {qip_path\)\s+([^\s\]]+\.v)\s*\]} $qip] {
-		read_verilog [file join $rtl/GEN [file dirname $q] $f]
+		read_verilog -sv [file join $rtl/GEN [file dirname $q] $f]
 	}
 }
 
