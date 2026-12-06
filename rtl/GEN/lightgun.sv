@@ -23,11 +23,11 @@ module lightgun
 	input  [7:0] SENSOR_DELAY,
 	
 	output [2:0] TARGET,
-	output       SENSOR,
-	output       BTN_A,
-	output       BTN_B,
-	output       BTN_C,
-	output       BTN_START
+	output reg   SENSOR,
+	output reg   BTN_A,
+	output reg   BTN_B,
+	output reg   BTN_C,
+	output reg   BTN_START
 );
 
 assign TARGET  = { 2'd0, ~offscreen & draw};
