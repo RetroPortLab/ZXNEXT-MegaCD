@@ -5,3 +5,6 @@ vivado/build/
 *.log
 .Xil/
 release/
+
+# the Mega CD BIOS: never in the repository
+*.rom
