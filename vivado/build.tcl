@@ -53,7 +53,8 @@ read_verilog -sv [list \
 	$rtl/FX68K/fx68k.sv $rtl/FX68K/fx68kAlu.sv $rtl/FX68K/uaddrPla.sv \
 	$rtl/GEN/gen.sv $rtl/GEN/gen_io.sv $rtl/GEN/teamplayer.sv $rtl/GEN/multitap.sv $rtl/GEN/lightgun.sv \
 	$rtl/cheatcodes.sv $rtl/MCD/CDDA_FIFO.v ]
-read_verilog [list $rtl/GEN/fourway.v $rtl/GEN/genesis_lpf.v $rtl/GEN/audio_iir_filter.v]
+# (MiSTer's own .v files use SystemVerilog's declarations in unnamed blocks)
+read_verilog -sv [list $rtl/GEN/fourway.v $rtl/GEN/genesis_lpf.v $rtl/GEN/audio_iir_filter.v]
 
 # the sound chips: jt12 (YM2612) and jt89 (SN76489), the files their .qip lists
 foreach q {jt12/jt12.qip jt89/jt89.qip} {
