@@ -542,13 +542,13 @@ wire md_wrl = ~GEN_RAM_CE_N & ~GEN_WRL_N;
 wire md_wrh = ~GEN_RAM_CE_N & ~GEN_WRH_N;
 wire md_any = md_rd | md_wrl | md_wrh;
 reg  md_taken = 0, md_bsy = 0;
-wire md_req = md_any & ~md_taken;
+wire md_req = md_any & ~md_taken & rst_n;
 assign md_busy = md_bsy;
 
 wire prg_rd = ~PRG_OE_N;
 wire prg_any = prg_rd | ~PRG_WRL_N | ~PRG_WRH_N;
 reg  prg_taken = 0, prg_bsy = 0;
-wire prg_req = prg_any & ~prg_taken;
+wire prg_req = prg_any & ~prg_taken & rst_n;
 assign prg_busy = prg_bsy;
 
 // PCM RAM writes: each rise of the strobe, into a 4-deep queue
@@ -563,11 +563,15 @@ reg        pa_valid = 0;
 reg  [3:0] pa_age = 0;          // clocks since the byte came (Q_A settles into the PCM's DO)
 wire       pa_hit = pa_valid && pa_tag == PCM_AA;
 assign pcm_rdy = pa_hit && pa_age == 4'd15;
-wire       pa_req = PCM_RDA & ~pa_hit;
+wire       pa_req = PCM_RDA & ~pa_hit & rst_n;
 // the sound's read
 reg [15:0] pb_tag = 0;
 reg        pb_valid = 0;
-wire       pb_req = ~(pb_valid && pb_tag == PCM_AB);
+// (0.9: none of the console's requests while it is held.  0.8 cleared
+// pb_valid every clock of the hold, so the sound's read was asked for
+// without end, ahead of the control CPU's port: the firmware waited for
+// its first SRAM write for ever, and nothing came up, not even the menu.)
+wire       pb_req = ~(pb_valid && pb_tag == PCM_AB) & rst_n;
 
 reg  [1:0] tst_s = 0;
 reg        tst_busy = 0;
@@ -591,7 +595,7 @@ always @(posedge clk_sys) begin
 
 	// the PCM write queue
 	pcm_wea_d <= PCM_WEA;
-	if (PCM_WEA && !pcm_wea_d) begin
+	if (PCM_WEA && !pcm_wea_d && rst_n) begin
 		pq_a[pq_wp] <= PCM_AA; pq_d[pq_wp] <= PCM_DA;
 		pq_wp <= pq_wp + 2'd1;
 		if (pa_tag == PCM_AA) pa_valid <= 0;
@@ -643,13 +647,13 @@ always @(posedge clk_sys) begin
 				st <= S_WR1;
 			end
 		end
-		else if (WR0_REQ && !wr0_ack) begin
+		else if (WR0_REQ && !wr0_ack && rst_n) begin
 			who <= C_W0;
 			sram_a <= W_WR0 + WR0_A;
 			if (!WR0_WE) begin sram_oe_n <= 0; st <= S_RD1; end
 			else begin sram_dout <= WR0_DO; sram_dout_en <= 1; st <= S_WR1; end
 		end
-		else if (WR1_REQ && !wr1_ack) begin
+		else if (WR1_REQ && !wr1_ack && rst_n) begin
 			who <= C_W1;
 			sram_a <= W_WR1 + WR1_A;
 			if (!WR1_WE) begin sram_oe_n <= 0; st <= S_RD1; end
