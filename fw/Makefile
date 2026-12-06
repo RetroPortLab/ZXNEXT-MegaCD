@@ -1,0 +1,46 @@
+# NEXTMegaCD control CPU firmware (RV32IMC, PicoRV32)
+# Needs clang + ld.lld (any recent LLVM) or set CC/LD to a riscv32 GCC.
+CC      := clang
+LD      := ld.lld
+OBJCOPY := llvm-objcopy
+TARGET  := --target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32
+CFLAGS  := $(TARGET) -Oz -ffreestanding -fno-common -fno-strict-aliasing -ffunction-sections -fdata-sections \
+           $(EXTRA) -Wall -Wno-unused-function -Wno-initializer-overrides -Wno-empty-body -I. -Ifatfs -Iinclude
+SRCS    := main.c mcd.c lib.c sd.c osd.c input.c fatfs/ff.c fatfs/ffunicode.c
+B       ?= build
+# 48 KB in 12 block RAMs of 1K x 32 (fw_a.hex ... fw_l.hex)
+FWWORDS := 12288
+LDS     := link.ld
+OBJS    := $(patsubst %.c,$(B)/%.o,$(SRCS)) $(B)/start.o
+
+all: $(B)/fw.hex
+
+$(B)/%.o: %.c $(wildcard *.h fatfs/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# (lib.c at -Os: -Oz calls libgcc helpers for its 64-bit shifts; input.c
+# has none since 0.18 and builds at -Oz with the rest)
+$(B)/lib.o: $(B)/%.o: %.c $(wildcard *.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Os -c $< -o $@
+
+$(B)/start.o: start.S
+	@mkdir -p $(B)
+	$(CC) $(TARGET) -c $< -o $@
+
+$(B)/fw.elf: $(OBJS) $(LDS)
+	$(LD) -T $(LDS) --gc-sections -o $@ $(OBJS)
+
+$(B)/fw.bin: $(B)/fw.elf
+	$(OBJCOPY) -O binary $< $@
+
+# one 32-bit little-endian word per line for $readmemh, padded to the RAM
+# size, then split into the 1K-word banks
+$(B)/fw.hex: $(B)/fw.bin
+	python3 tools/bin2hex.py $< $@ $(FWWORDS)
+	python3 -c "import sys; w=open('$@').read().split(); [open('$(B)/fw_%c.hex' % (97+i),'w').write('\\n'.join(w[i*1024:(i+1)*1024])+'\\n') for i in range(len(w)//1024)]"
+	@echo "firmware: $$(stat -c %s $<) bytes of $$(($(FWWORDS) * 4))"
+
+clean:
+	rm -rf build build_sim

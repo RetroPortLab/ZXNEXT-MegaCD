@@ -1,0 +1,7 @@
+build/
+fw/build/
+vivado/build/
+*.jou
+*.log
+.Xil/
+release/

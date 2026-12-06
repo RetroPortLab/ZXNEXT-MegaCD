@@ -1,0 +1,736 @@
+// NEXTMegaCD control firmware: loads the Mega CD BIOS from the SD card into
+// the SRAM, starts the console, plays the CD drive from a CUE/BIN image
+// (mcd.c), keeps the backup RAM in a file, and runs the OSD menu and the
+// keyboard pad.  (SNESNext's firmware, made over for the Mega CD.)
+//
+// GPL-3.0
+#include "lib.h"
+#include "hw.h"
+#include "osd.h"
+#include "icons.h"
+#include "input.h"
+#include "fatfs/ff.h"
+#include "mcd.h"
+
+#define VERSION "NEXTMegaCD 0.1"
+#define MACHINE "Mega Drive + Mega CD"
+
+#define CORE_CFG    REG(0x1C)
+#define VID_DBG1    REG(0x1D)   // {console lines per frame [30:21], master clocks per frame [20:0]}
+#define VID_DBG2    REG(0x1E)
+#define KEY_PAD     REG(0x19)   // keyboard pad 1 (12 bits, SNES order: the core maps it)
+#define BRM_ADDR    REG(0x26)   // backup RAM: address
+#define BRM_DATA    REG(0x27)   // backup RAM: a byte (both ways step the address)
+#define BRM_DIRTY   REG(0x28)   // [0] the console wrote the backup RAM since the last read
+// core_cfg bits (see next/megacdnext_core.v)
+#define CC_RUN      (1u << 16)
+#define CC_COLD     (1u << 17)
+#define CC_PAL      (1u << 18)
+#define CC_PADS_OFF (1u << 19)
+#define CC_SWAP     (1u << 20)
+#define CC_MDPAD    (1u << 21)
+#define CC_EXPORT   (1u << 22)
+#define CC_J3BUT    (1u << 23)
+
+// SRAM (byte addresses)
+#define BIOS_ADDR   0x000000u
+#define BIOS_SIZE   0x20000u
+#define PRG_ADDR    0x080000u
+#define WORK_ADDR   0x150000u
+
+static FATFS fs[2];
+static int sd_mounted;
+static int card_ok[2];
+static int home_card;            // the card with /megacd: the default drive
+
+// ------------------------------------------------------------ settings
+static char disc_path[PATH_LEN] = "";
+static uint8_t pads_hold;        // pads kept from the console: menu just closed, or Start + Z, until every button is up
+static uint8_t mdpad = 1;        // scan Mega Drive pads
+static uint8_t pad3;             // 3-button pads for the games
+static uint8_t joyswap;          // player 1 on the Next's left port
+static uint8_t region;           // 0 as the BIOS says, 1 USA, 2 Europe, 3 Japan
+static uint8_t scanlines;
+static uint8_t aspect43 = 1;     // 720p: 4:3 (896 wide) instead of wider (1024)
+static uint8_t hdmi_audio = 1;
+static uint8_t vga_mode;         // VGA connector: 0 as the Next is set up, 1 31 kHz, 2 15 kHz RGB
+static int8_t  next_rgb = -1;    // /machines/next/config.ini scandoubler=0: RGB (SCART)
+static uint8_t hdmi720;          // HDMI as 1280x720p 60 Hz instead of 720x480p (VGA then off)
+static uint8_t autoload = 1;
+
+static uint32_t cfg_shadow;      // core_cfg
+static int running;              // the BIOS is loaded and the console runs
+static uint8_t bios_region;      // the BIOS's own: 1 USA, 2 Europe, 3 Japan
+static char bios_dir[128];       // the folder the BIOS came from ("" /megacd)
+
+static const char *cfg_name(void) { return "/megacd/nextmegacd.cfg"; }
+static int atoi_(const char *v) { int n = 0; while (*v >= '0' && *v <= '9') n = n * 10 + *v++ - '0'; return n; }
+static const char *const region_cfg[4] = { "auto", "usa", "europe", "japan" };
+
+static void cfg_save(void)
+{
+	FIL f; UINT n; char *line = (char *)scratch + 2048;
+	if (f_open(&f, cfg_name(), FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return;
+	snprintf_(line, 1000, "disc=%s\nmdpads=%u\npad3=%u\njoyswap=%u\nregion=%s\nscanlines=%u\naspect=%s\n"
+	                      "hdmi_audio=%u\nhdmi_video=%s\nvga=%s\nautoload=%u\n",
+	          disc_path, mdpad, pad3, joyswap, region_cfg[region & 3], scanlines,
+	          aspect43 ? "4:3" : "wide", hdmi_audio, hdmi720 ? "720p" : "480p",
+	          vga_mode == 1 ? "31k" : vga_mode == 2 ? "15k" : "auto", autoload);
+	f_write(&f, line, strlen(line), &n);
+	f_close(&f);
+}
+
+// The Next's own video setting (NextZXOS keeps it): scandoubler=0 is 15 kHz
+// RGB for SCART, 1 is 31 kHz VGA
+static __attribute__((noinline)) void next_cfg_load(void)
+{
+	FIL f; UINT n;
+	if (f_open(&f, "0:/machines/next/config.ini", FA_READ) != FR_OK &&
+	    f_open(&f, "1:/machines/next/config.ini", FA_READ) != FR_OK) return;
+	char *data = (char *)scratch;
+	f_read(&f, data, sizeof(scratch) - 1, &n);
+	data[n] = 0;
+	f_close(&f);
+	for (char *l = data; *l; ) {
+		char *e = strchr(l, '\n'); if (e) *e = 0;
+		char *c = strchr(l, ';'); if (c) *c = 0;
+		while (*l == ' ' || *l == '\t') l++;
+		if (!memcmp(l, "scandoubler", 11)) {
+			char *v = strchr(l, '=');
+			if (v) { v++; while (*v == ' ') v++; next_rgb = *v == '0'; }
+		}
+		if (!e) break;
+		l = e + 1;
+	}
+}
+
+static __attribute__((noinline)) void cfg_load(void)
+{
+	FIL f; UINT n;
+	if (f_open(&f, cfg_name(), FA_READ) != FR_OK) return;
+	char *data = (char *)scratch;
+	f_read(&f, data, sizeof(scratch) - 1, &n);
+	data[n] = 0;
+	f_close(&f);
+	for (char *l = data; *l; ) {
+		char *e = strchr(l, '\n'); if (e) *e = 0;
+		char *r = strchr(l, '\r'); if (r) *r = 0;
+		char *v = strchr(l, '=');
+		if (v) {
+			*v++ = 0;
+			if (!strcmp(l, "disc")) strlcpy_(disc_path, v, sizeof(disc_path));
+			else if (!strcmp(l, "mdpads")) mdpad = v[0] == '1';
+			else if (!strcmp(l, "pad3")) pad3 = v[0] == '1';
+			else if (!strcmp(l, "joyswap")) joyswap = v[0] == '1';
+			else if (!strcmp(l, "region")) { for (int i = 0; i < 4; i++) if (!strcmp(v, region_cfg[i])) region = i; }
+			else if (!strcmp(l, "scanlines")) scanlines = atoi_(v) & 3;
+			else if (!strcmp(l, "aspect")) aspect43 = v[0] == '4';
+			else if (!strcmp(l, "hdmi_audio")) hdmi_audio = v[0] != '0';
+			else if (!strcmp(l, "hdmi_video")) hdmi720 = !strcmp(v, "720p");
+			else if (!strcmp(l, "vga")) vga_mode = !strcmp(v, "31k") ? 1 : !strcmp(v, "15k") ? 2 : 0;
+			else if (!strcmp(l, "autoload")) autoload = v[0] != '0';
+		}
+		if (!e) break;
+		l = e + 1;
+	}
+}
+
+// ------------------------------------------------------------ core control
+static void set_video(void)
+{
+	VIDEO = (scanlines & 3) | (aspect43 << 3) | ((uint32_t)hdmi720 << 14);
+	int rgb = vga_mode == 2 || (vga_mode == 0 && next_rgb == 1);
+	MISC  = (hdmi_audio ? 0 : MISC_DVI) | (rgb ? MISC_RGB15K : 0);
+}
+
+static int eff_region(void) { return region ? region : bios_region ? bios_region : 1; }
+
+static void core_write(void)
+{
+	uint32_t c = cfg_shadow & ~(CC_MDPAD | CC_SWAP | CC_PADS_OFF | CC_PAL | CC_EXPORT | CC_J3BUT);
+	int r = eff_region();
+	if (mdpad)    c |= CC_MDPAD;
+	if (joyswap)  c |= CC_SWAP;
+	if (pad3)     c |= CC_J3BUT;
+	if (r == 2)   c |= CC_PAL;
+	if (r != 3)   c |= CC_EXPORT;
+	if (osd_visible() || pads_hold) c |= CC_PADS_OFF;
+	cfg_shadow = c;
+	CORE_CFG = c;
+	KEY_PAD = osd_visible() ? 0 : input_pad();
+}
+
+// SRAM port: byte address, one 16-bit word at a time
+static inline void tst_wait(void) { while (TST_CTRL & 1) ; }
+static void tst_wr(uint32_t a, uint16_t d) { TST_ADDR = a; TST_DATA = d; tst_wait(); }
+
+static char status_msg[34];
+
+// ------------------------------------------------------------ backup RAM
+// The Mega CD's own 8 KB backup RAM, kept in /megacd/backup.brm (one for
+// all games, as in the console) and written a while after a game stops
+// changing it.  A new one is formatted as MiSTer's Main does it.
+static const char *brm_name(void) { return "/megacd/backup.brm"; }
+static const uint8_t brm_tail[64] = {
+	0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x00, 0x00, 0x00, 0x00, 0x40,
+	0x00, 0x7D, 0x00, 0x7D, 0x00, 0x7D, 0x00, 0x7D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x53, 0x45, 0x47, 0x41, 0x5F, 0x43, 0x44, 0x5F, 0x52, 0x4F, 0x4D, 0x00, 0x01, 0x00, 0x00, 0x00,
+	0x52, 0x41, 0x4D, 0x5F, 0x43, 0x41, 0x52, 0x54, 0x52, 0x49, 0x44, 0x47, 0x45, 0x5F, 0x5F, 0x5F,
+};
+
+static __attribute__((noinline)) void brm_load(void)
+{
+	FIL f; UINT n = 0;
+	BRM_ADDR = 0;
+	if (f_open(&f, brm_name(), FA_READ) == FR_OK) {
+		for (uint32_t a = 0; a < 8192; a += 1024) {
+			if (f_read(&f, scratch, 1024, &n) != FR_OK || n != 1024) break;
+			for (int i = 0; i < 1024; i++) BRM_DATA = scratch[i];
+		}
+		f_close(&f);
+		if (n == 1024) { (void)BRM_DIRTY; return; }
+		BRM_ADDR = 0;
+	}
+	for (int i = 0; i < 8192 - 64; i++) BRM_DATA = 0;
+	for (int i = 0; i < 64; i++) BRM_DATA = brm_tail[i];
+	(void)BRM_DIRTY;
+}
+
+static void brm_save(void)
+{
+	FIL f; UINT n;
+	if (f_open(&f, brm_name(), FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return;
+	BRM_ADDR = 0;
+	for (uint32_t a = 0; a < 8192; a += 1024) {
+		for (int i = 0; i < 1024; i++) scratch[i] = BRM_DATA;
+		f_write(&f, scratch, 1024, &n);
+	}
+	f_close(&f);
+}
+
+static void brm_poll(void)
+{
+	static uint32_t next, last_write;
+	static int pending;
+	uint32_t now = millis();
+	if ((int32_t)(now - next) < 0) return;
+	next = now + 250;
+	if (BRM_DIRTY & 1) { pending = 1; last_write = now; }
+	else if (pending && now - last_write > 1500) { pending = 0; brm_save(); }
+}
+
+// ------------------------------------------------------------ BIOS
+// cd_bios.rom in the disc's folder, else /megacd/boot.rom (MiSTer's names);
+// loaded big-endian into the SRAM as the 68000 reads it.  Its header gives
+// the region (0x1F0: J, U, E).
+static int bios_file(const char *dir, FIL *f)
+{
+	static char p[PATH_LEN];
+	if (dir[0]) {
+		snprintf_(p, sizeof(p), "%s/cd_bios.rom", dir);
+		if (f_open(f, p, FA_READ) == FR_OK) return 2;
+	}
+	return f_open(f, "/megacd/boot.rom", FA_READ) == FR_OK;
+}
+
+static int bios_load(const char *dir)
+{
+	FIL f; UINT n;
+	int which = bios_file(dir, &f);
+	if (!which) { strlcpy_(status_msg, "Put boot.rom in /megacd", sizeof(status_msg)); return 0; }
+	uint32_t a = 0;
+	bios_region = 0;
+	while (a < BIOS_SIZE) {
+		if (f_read(&f, scratch, 2048, &n) != FR_OK || !n) break;
+		if (a == 0 && n > 0x1F0) {
+			uint8_t r = scratch[0x1F0];
+			bios_region = r == 'J' ? 3 : r == 'E' ? 2 : r == 'U' ? 1 : 0;
+		}
+		for (UINT i = 0; i + 1 < n; i += 2) tst_wr(BIOS_ADDR + a + i, (scratch[i] << 8) | scratch[i + 1]);
+		a += n;
+	}
+	f_close(&f);
+	if (a < 0x10000) { strlcpy_(status_msg, "The BIOS file is too short", sizeof(status_msg)); return 0; }
+	strlcpy_(bios_dir, which == 2 ? dir : "", sizeof(bios_dir));
+	printf_("bios: %u KB, region %u\n", (unsigned)(a >> 10), bios_region);
+	return 1;
+}
+
+// ------------------------------------------------------------ starting
+static void folder_of(const char *path, char *out, int n)
+{
+	strlcpy_(out, path, n);
+	char *s = strrchr(out, '/');
+	if (s) *s = 0; else out[0] = 0;
+}
+
+// hold the console, load the BIOS (for the disc's folder), the backup RAM
+// and the disc, then let it run
+static int console_start(const char *disc)
+{
+	static char dir[128];
+	const char *why = 0;
+	status_msg[0] = 0;
+	if (running) brm_save();
+	running = 0;
+	cfg_shadow = (cfg_shadow & ~CC_RUN) | CC_COLD;
+	core_write();
+	folder_of(disc ? disc : "", dir, sizeof(dir));
+	if (!bios_load(disc ? dir : "")) return 0;
+	brm_load();
+	// the main CPU's work RAM and the PRG-RAM start clear
+	for (uint32_t a = 0; a < 0x10000; a += 2) tst_wr(WORK_ADDR + a, 0);
+	mcd_unload();
+	if (disc && !mcd_load(disc, &why)) strlcpy_(status_msg, why, sizeof(status_msg));
+	mcd_reset();
+	core_write();
+	delay_ms(10);                      // the video RAM is cleared meanwhile
+	cfg_shadow &= ~CC_COLD;
+	core_write();
+	delay_ms(2);
+	cfg_shadow |= CC_RUN;
+	core_write();
+	running = 1;
+	return 1;
+}
+
+static void console_reset(void)
+{
+	if (!running) return;
+	cfg_shadow &= ~CC_RUN;
+	core_write();
+	delay_ms(2);
+	mcd_reset();
+	cfg_shadow |= CC_RUN;
+	core_write();
+}
+
+// a disc chosen in the menu: another disc of the same game (the same
+// folder) goes in the running console, as a disc swap; anything else
+// starts the console again with it
+static int disc_insert(const char *path)
+{
+	static char a[128], b[128];
+	const char *why = 0;
+	folder_of(path, a, sizeof(a));
+	folder_of(disc_path, b, sizeof(b));
+	if (running && disc_path[0] && !strcmp(a, b)) {
+		if (!mcd_load(path, &why)) { strlcpy_(status_msg, why, sizeof(status_msg)); return 0; }
+		return 1;
+	}
+	return console_start(path);
+}
+
+// ------------------------------------------------------------ file list
+// (SNESNext 0.24's: only the lines on the screen are held, a window of WIN
+// entries in the scratch buffer, so a folder can hold any number of discs)
+#define WIN  13
+#define SLOT 130
+#define SLOTP(i) ((char *)scratch + (i) * SLOT)
+#define WKEY  SLOTP(WIN)
+#define WCAND SLOTP(WIN + 1)
+#define FNAME(n) (SLOTP((n) - menu_top) + 1)
+#define ISDIR(n) (SLOTP((n) - menu_top)[0] < 2)
+static int menu_mode, menu_sel, menu_top;
+static int file_count, wn, wrank;
+static uint8_t wmode, wkeyed;
+static char cur_dir[128] = "/megacd";
+
+static const char *basename_(const char *p) { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }
+
+static char *mk_entry(char *e, int cls, const char *name) { e[0] = cls; strlcpy_(e + 1, name, SLOT - 1); return e; }
+static int ecmp(const char *a, const char *b) { return a[0] != b[0] ? a[0] - b[0] : strcasecmp(a + 1, b + 1); }
+
+static void win_add(int cls, const char *name)
+{
+	char *c = mk_entry(WCAND, cls, name);
+	int i;
+	file_count++;
+	if (wkeyed) {
+		int d = ecmp(c, WKEY);
+		if (wmode == 2 ? d >= 0 : wmode ? d < 0 : d <= 0) { if (wmode != 2) wrank++; return; }
+	}
+	if (wmode != 2) {
+		for (i = wn; i > 0 && ecmp(c, SLOTP(i - 1)) < 0; i--) ;
+		if (i >= WIN) return;
+		if (wn < WIN) wn++;
+		memmove(SLOTP(i + 1), SLOTP(i), (wn - 1 - i) * SLOT);
+	}
+	else {
+		for (i = 0; i < wn && ecmp(c, SLOTP(i)) > 0; i++) ;
+		if (wn < WIN) { memmove(SLOTP(i + 1), SLOTP(i), (wn - i) * SLOT); wn++; }
+		else { if (!i) return; i--; memmove(SLOTP(0), SLOTP(1), i * SLOT); }
+	}
+	memcpy(SLOTP(i), c, SLOT);
+}
+
+static int at_root(const char *p)
+{
+	if (p[0] && p[1] == ':') p += 2;
+	return !p[0] || !strcmp(p, "/");
+}
+static int is_card_name(const char *n) { return (n[0] == '0' || n[0] == '1') && n[1] == ':' && !n[2]; }
+
+static void win_load(const char *key, int mode)
+{
+	DIR d; FILINFO fi;
+	wkeyed = key != 0; wmode = mode;
+	if (key) memmove(WKEY, key, SLOT);
+	file_count = wn = wrank = 0;
+	if (!at_root(cur_dir)) win_add(0, "..");
+	else if (card_ok[0] && card_ok[1]) {
+		int here = (cur_dir[0] && cur_dir[1] == ':') ? cur_dir[0] - '0' : home_card;
+		win_add(0, here ? "0:" : "1:");
+	}
+	if (f_opendir(&d, cur_dir[0] ? cur_dir : "/") != FR_OK) return;
+	while (f_readdir(&d, &fi) == FR_OK && fi.fname[0]) {
+		if (fi.fattrib & (AM_HID | AM_SYS)) continue;
+		int dir = (fi.fattrib & AM_DIR) != 0;
+		const char *ext = strrchr(fi.fname, '.');
+		int match = ext && !strcasecmp(ext, ".cue");
+		if (!dir && !match) continue;
+		win_add(dir ? 1 : 2, fi.fname);
+	}
+	f_closedir(&d);
+}
+
+static void win_start(const char *name)
+{
+	if (name) {
+		win_load(mk_entry(WKEY, 2, name), 1);
+		menu_top = wrank;
+		if (wn) { menu_sel = menu_top; return; }
+	}
+	win_load(0, 0);
+	menu_sel = menu_top = 0;
+}
+
+// ------------------------------------------------------------ menu
+enum { M_MAIN, M_FILES, M_CTRL };
+enum { MI_DISC, MI_EJECT, MI_RESET, MI_CTRL, MI_REGION, MI_ASPECT, MI_SCAN, MI_HDMI, MI_TIMING, MI_VGA, MI_AUTO, MI_EXIT, MAIN_ITEMS };
+enum { CI_MDPAD, CI_PAD3, CI_SWAP, CI_BACK, CTRL_ITEMS };
+
+static int scroll_t, scroll_on;
+static const char *scrolled(const char *s, int room)
+{
+	int max = (int)strlen(s) - room;
+	if (max <= 0) return s;
+	scroll_on = 1;
+	if (scroll_t > max + 10) scroll_t = 0;
+	int pos = scroll_t < 5 ? 0 : scroll_t - 5;
+	return s + (pos > max ? max : pos);
+}
+
+static void draw_title(const char *page)
+{
+	char line[40];
+	snprintf_(line, sizeof(line), " %s", page ? page : VERSION);
+	int n = strlen(line);
+	while (n < OSD_COLS - 21) line[n++] = ' ';
+	strlcpy_(line + n, MACHINE, sizeof(line) - n);
+	osd_print(0, line, 0);
+	osd_style(0, ST_TITLE);
+}
+
+static void draw_footer(const char *text, int warn)
+{
+	char line[40];
+	snprintf_(line, sizeof(line), " %s", text);
+	osd_print(15, line, 0);
+	osd_style(15, warn ? ST_WARN : ST_FOOT);
+}
+
+static const char *const scan_names[4] = { "off", "light (25%)", "medium (50%)", "dark (75%)" };
+static const char *const region_names[4] = { "Auto", "USA (NTSC)", "Europe (PAL)", "Japan (NTSC)" };
+
+static void draw_menu(void)
+{
+	char v[40];
+	osd_clear();
+	scroll_on = 0;
+	if (menu_mode == M_MAIN) {
+		draw_title(0);
+		for (int i = 0; i < MAIN_ITEMS; i++) {
+			int sel = i == menu_sel, l = 1 + i;
+			switch (i) {
+			case MI_DISC:     { const char *g = disc_path[0] && mcd_loaded() ? basename_(disc_path) : "none";
+			                    osd_item(l, IC_CD, "Disc", sel ? scrolled(g, 23) : g, sel, 0); break; }
+			case MI_EJECT:    osd_item(l, IC_EJECT, "Eject disc", 0, sel, 0); break;
+			case MI_RESET:    osd_item(l, IC_RESET, "Reset console", 0, sel, 0); break;
+			case MI_CTRL:     osd_item(l, IC_JOYSTICK, "Controls", "pads", sel, 0); break;
+			case MI_REGION:   if (!region) { snprintf_(v, sizeof(v), "Auto: %s", region_names[eff_region()]); osd_item(l, IC_MACHINE, "Region", v, sel, 1); }
+			                  else osd_item(l, IC_MACHINE, "Region", region_names[region], sel, 1);
+			                  break;
+			case MI_ASPECT:   if (!hdmi720) { osd_item(l, IC_VIDEO, "Aspect ratio", "4:3 (480p)", 0, 0); osd_style(l, ST_DIM); }
+			                  else osd_item(l, IC_VIDEO, "Aspect ratio", aspect43 ? "4:3" : "wider", sel, 1);
+			                  break;
+			case MI_SCAN:     osd_item(l, IC_VIDEO, "Scanlines", scan_names[scanlines], sel, 1); break;
+			case MI_HDMI:     osd_item(l, IC_AUDIO, "HDMI audio", hdmi_audio ? "on" : "off (DVI)", sel, 1); break;
+			case MI_TIMING:   osd_item(l, IC_VIDEO, "HDMI video", hdmi720 ? "720p (VGA off)" : "480p", sel, 1); break;
+			case MI_VGA:      { int rgb = vga_mode == 2 || (vga_mode == 0 && next_rgb == 1);
+			                    osd_item(l, IC_VIDEO, "VGA", vga_mode == 1 ? "31 kHz" : vga_mode == 2 ? "15 kHz RGB" : rgb ? "as Next: RGB" : "as Next: 31 kHz", sel, 1); break; }
+			case MI_AUTO:     osd_item(l, IC_CD, "Start last disc", autoload ? "yes" : "no", sel, 1); break;
+			case MI_EXIT:     osd_item(l, IC_EXIT, "Exit menu", 0, sel, 0); break;
+			}
+		}
+		osd_rule(1 + MI_EJECT); osd_rule(1 + MI_RESET); osd_rule(1 + MI_CTRL); osd_rule(1 + MI_VGA); osd_rule(1 + MI_AUTO);
+		if (!sd_mounted) draw_footer("No SD card / FAT32", 1);
+		else if (status_msg[0]) draw_footer(status_msg, 1);
+		else if (!running) draw_footer("Put boot.rom in /megacd", 1);
+		else if (!mcd_loaded()) draw_footer("Choose a disc (.cue)", 0);
+		else if (menu_sel >= MI_REGION && menu_sel <= MI_AUTO) draw_footer("\x1e \x1f change   Esc close", 0);
+		else draw_footer("Enter select   Esc close", 0);
+	}
+	else if (menu_mode == M_CTRL) {
+		draw_title("Controls");
+		for (int i = 0; i < CTRL_ITEMS; i++) {
+			int sel = i == menu_sel, l = 1 + i;
+			if (i == CI_MDPAD)      osd_item(l, IC_JOYSTICK, "Mega Drive pads", mdpad ? "on" : "off (sticks)", sel, 1);
+			else if (i == CI_PAD3)  osd_item(l, IC_JOYSTICK, "Pads for games", pad3 ? "3 buttons" : "6 buttons", sel, 1);
+			else if (i == CI_SWAP)  osd_item(l, IC_JOYSTICK, "Player 1", joyswap ? "left port" : "right port", sel, 1);
+			else                    osd_item(l, IC_EXIT, "Back", 0, sel, 0);
+		}
+		osd_rule(1 + CI_SWAP);
+		draw_footer(menu_sel == CI_BACK ? "Enter select   Esc back" : "\x1e \x1f change   Esc back", 0);
+	}
+	else {
+		draw_title("Choose a disc");
+		for (int i = 0; i < 13; i++) {
+			int n = menu_top + i;
+			if (i >= wn) break;
+			const char *ic = ISDIR(n) ? (strcmp(FNAME(n), "..") ? IC_FOLDER : IC_PARENT) : IC_CD;
+			const char *nm = !strcmp(FNAME(n), "..") ? "Parent folder" :
+			                 is_card_name(FNAME(n)) ? (FNAME(n)[0] == '0' ? "SD card 0" : "SD card 1") : FNAME(n);
+			if (n == menu_sel) {
+				strlcpy_(v, scrolled(nm, 28), 29);
+				nm = v;
+			}
+			osd_item(2 + i, ic, nm, 0, n == menu_sel, 0);
+		}
+		osd_scrollbar(2, 13, menu_top, 13, file_count);
+		snprintf_(v, sizeof(v), " %s", cur_dir[0] ? cur_dir : "/");
+		osd_print(1, v, 0);
+		osd_style(1, ST_DIM);
+		osd_rule(1);
+		if (!file_count) osd_item(3, 0, "No discs here", 0, 0, 0);
+		draw_footer(".cue + .bin disc images", 0);
+	}
+	osd_update();
+}
+
+static void menu_open(void)
+{
+	input_release_all();
+	menu_mode = M_MAIN; menu_sel = 0;
+	osd_show(1);
+	core_write();
+	draw_menu();
+}
+
+static void menu_close(void) { osd_show(0); pads_hold = 1; core_write(); }
+
+static void open_files(void)
+{
+	menu_mode = M_FILES;
+	if (disc_path[0]) {
+		folder_of(disc_path, cur_dir, sizeof(cur_dir));
+		DIR d; if (f_opendir(&d, cur_dir[0] ? cur_dir : "/") != FR_OK) strcpy(cur_dir, "/megacd"); else f_closedir(&d);
+	}
+	win_start(disc_path[0] ? basename_(disc_path) : 0);
+}
+
+static __attribute__((noinline)) void menu_key(int k)
+{
+	scroll_t = 0;
+	if (menu_mode == M_MAIN) {
+		int d = k == MK_LEFT ? -1 : 1;
+		switch (k) {
+		case MK_UP:   menu_sel = (menu_sel + MAIN_ITEMS - 1) % MAIN_ITEMS;
+		              if (menu_sel == MI_ASPECT && !hdmi720) menu_sel--; break;
+		case MK_DOWN: menu_sel = (menu_sel + 1) % MAIN_ITEMS;
+		              if (menu_sel == MI_ASPECT && !hdmi720) menu_sel++; break;
+		case MK_ESC: case MK_BACK: menu_close(); return;
+		case MK_LEFT: case MK_RIGHT: case MK_ENTER:
+			switch (menu_sel) {
+			case MI_DISC:   if (k == MK_ENTER || k == MK_RIGHT) open_files(); break;
+			case MI_EJECT:  if (k == MK_ENTER) { mcd_unload(); disc_path[0] = 0; cfg_save(); } break;
+			case MI_RESET:  if (k == MK_ENTER) {
+			                    if (running) { console_reset(); menu_close(); return; }
+			                    console_start(disc_path[0] ? disc_path : 0);
+			                } break;
+			case MI_CTRL:   if (k == MK_ENTER || k == MK_RIGHT) { menu_mode = M_CTRL; menu_sel = 0; } break;
+			case MI_REGION: region = (region + (d < 0 ? 3 : 1)) & 3; cfg_save();
+			                if (running) console_start(disc_path[0] ? disc_path : 0);
+			                break;
+			case MI_ASPECT: if (hdmi720) { aspect43 = !aspect43; set_video(); cfg_save(); } break;
+			case MI_SCAN:   scanlines = (scanlines + d) & 3; set_video(); cfg_save(); break;
+			case MI_HDMI:   hdmi_audio = !hdmi_audio; set_video(); cfg_save(); break;
+			case MI_TIMING: hdmi720 = !hdmi720; set_video(); cfg_save(); break;
+			case MI_VGA:    vga_mode = (vga_mode + (d < 0 ? 2 : 1)) % 3; set_video(); cfg_save(); break;
+			case MI_AUTO:   autoload = !autoload; cfg_save(); break;
+			case MI_EXIT:   if (k == MK_ENTER) { menu_close(); return; } break;
+			}
+			break;
+		}
+	}
+	else if (menu_mode == M_CTRL) {
+		switch (k) {
+		case MK_UP:   menu_sel = (menu_sel + CTRL_ITEMS - 1) % CTRL_ITEMS; break;
+		case MK_DOWN: menu_sel = (menu_sel + 1) % CTRL_ITEMS; break;
+		case MK_ESC: case MK_BACK: menu_mode = M_MAIN; menu_sel = MI_CTRL; break;
+		case MK_LEFT: case MK_RIGHT: case MK_ENTER:
+			if (menu_sel == CI_MDPAD)      { mdpad = !mdpad; core_write(); cfg_save(); }
+			else if (menu_sel == CI_PAD3)  { pad3 = !pad3; core_write(); cfg_save(); }
+			else if (menu_sel == CI_SWAP)  { joyswap = !joyswap; core_write(); cfg_save(); }
+			else if (k == MK_ENTER) { menu_mode = M_MAIN; menu_sel = MI_CTRL; }
+			break;
+		}
+	}
+	else {
+		switch (k) {
+		case MK_UP:
+			if (menu_sel <= 0) break;
+			if (--menu_sel < menu_top) {
+				int e = menu_top + wn - 1;
+				win_load(SLOTP(wn - 1), 2); menu_top = e - wn;
+				if (wn < WIN) { win_load(0, 0); menu_top = 0; }
+			}
+			break;
+		case MK_DOWN:
+			if (menu_sel >= file_count - 1) break;
+			if (++menu_sel >= menu_top + wn) { win_load(SLOTP(0), 0); menu_top++; }
+			break;
+		case MK_LEFT:
+			if (menu_top < WIN) win_start(0);
+			else { win_load(SLOTP(0), 2); menu_top -= wn; menu_sel = menu_top; }
+			break;
+		case MK_RIGHT:
+			if (menu_top + wn < file_count) { menu_top += wn; win_load(SLOTP(wn - 1), 0); menu_sel = menu_top; }
+			else if (file_count) menu_sel = file_count - 1;
+			break;
+		case MK_ESC: case MK_BACK: menu_mode = M_MAIN; menu_sel = MI_DISC; break;
+		case MK_ENTER:
+			if (!file_count) break;
+			if (ISDIR(menu_sel)) {
+				if (!strcmp(FNAME(menu_sel), "..")) { char *s = strrchr(cur_dir, '/'); if (s) *s = 0; }
+				else if (is_card_name(FNAME(menu_sel))) strlcpy_(cur_dir, FNAME(menu_sel), sizeof(cur_dir));
+				else { strlcat_(cur_dir, "/", sizeof(cur_dir)); strlcat_(cur_dir, FNAME(menu_sel), sizeof(cur_dir)); }
+				win_start(0);
+			}
+			else {
+				static char path[PATH_LEN];
+				snprintf_(path, sizeof(path), "%s/%s", cur_dir, FNAME(menu_sel));
+				draw_footer("Loading...", 0); osd_update();
+				status_msg[0] = 0;
+				int ok = disc_insert(path);
+				menu_mode = M_MAIN; menu_sel = MI_DISC;
+				if (ok && mcd_loaded()) {
+					strlcpy_(disc_path, path, sizeof(disc_path));
+					cfg_save();
+					menu_close();
+					return;
+				}
+			}
+			break;
+		default:
+			if (k > 0 && k < 0x100) { char l[2] = { (char)k, 0 }; win_start(l); }
+			break;
+		}
+	}
+	draw_menu();
+}
+
+// The menu with a joystick: directions move (repeating while held),
+// fire 1 = Enter, fire 2 = back.  Either port.
+static void joy_menu_poll(void)
+{
+	static uint32_t prev, t_next;
+	uint32_t in = INPUTS, j = (in & 0x3F) | ((in >> 8) & 0x3F);
+	uint32_t now = millis(), pressed = j & ~prev;
+	if (pressed & 0x08) input_menu_push(MK_UP);
+	if (pressed & 0x04) input_menu_push(MK_DOWN);
+	if (pressed & 0x02) input_menu_push(MK_LEFT);
+	if (pressed & 0x01) input_menu_push(MK_RIGHT);
+	if (pressed & 0x10) input_menu_push(MK_ENTER);
+	if (pressed & 0x20) input_menu_push(MK_ESC);
+	if (pressed & 0x0F) t_next = now + 400;
+	else if ((j & 0x0C) && (int32_t)(now - t_next) >= 0) {
+		input_menu_push((j & 0x08) ? MK_UP : MK_DOWN);
+		t_next = now + 80;
+	}
+	prev = j;
+}
+
+// ------------------------------------------------------------ main
+static __attribute__((noinline)) void pick_home_card(void)
+{
+	FILINFO fi;
+	int has0 = card_ok[0] && f_stat("0:/megacd", &fi) == FR_OK;
+	int has1 = card_ok[1] && f_stat("1:/megacd", &fi) == FR_OK;
+	home_card = (!has0 && has1) || (!card_ok[0] && card_ok[1]);
+	f_chdrive(home_card ? "1:" : "0:");
+}
+
+// Start + Z on a 6-button Mega Drive pad (either port) opens and closes the
+// menu; the console sees no pad until every button is up again
+static void pad_menu_poll(void)
+{
+	static uint8_t was;
+	uint32_t r = JOY_RAW;
+	r = (r | (r >> 11)) & 0x7FF;         // {start, A, X, Y, Z, fire 2, fire 1, up, down, left, right}
+	uint8_t on = (r & 0x440) == 0x440;   // Start and Z
+	if (on && !was) { input_menu_toggle(); pads_hold = 1; core_write(); }
+	was = on;
+	if (pads_hold && !osd_visible() && !r) { pads_hold = 0; core_write(); }
+}
+
+int main(void)
+{
+	POST = 0x01;
+	printf_("\n" VERSION " " MACHINE "\n");
+	CORE_CFG = 0;
+	set_video();
+	osd_show(0);
+	input_init();
+
+	for (int tries = 0; tries < 3 && !card_ok[0]; tries++) {
+		card_ok[0] = f_mount(&fs[0], "0:", 1) == FR_OK;
+		if (!card_ok[0]) delay_ms(200);
+	}
+	card_ok[1] = f_mount(&fs[1], "1:", 1) == FR_OK;
+	sd_mounted = card_ok[0] | card_ok[1];
+	pick_home_card();
+	POST = sd_mounted ? 0x02 : 0x42;
+	if (sd_mounted) { next_cfg_load(); cfg_load(); }
+	set_video();
+	core_write();
+
+	// the console starts with the last disc (or none: the BIOS's own screen)
+	int ok = sd_mounted && console_start(autoload && disc_path[0] ? disc_path : 0);
+	if (!ok || !mcd_loaded()) menu_open();
+
+	uint16_t pad_prev = 0;
+	for (;;) {
+		input_poll();
+		if (running) {
+			mcd_poll();
+			if (!(osd_visible() && menu_mode == M_FILES)) brm_poll();
+		}
+		POST = 0x80 | ((millis() >> 9) & 0x3F);
+		pad_menu_poll();
+		if (input_take_menu_toggle()) { if (osd_visible()) menu_close(); else menu_open(); }
+		if (input_take_reset()) console_reset();
+		if (osd_visible()) {
+			joy_menu_poll();
+			int k; while ((k = input_menu_key())) menu_key(k);
+			static uint32_t scroll_next;
+			if (scroll_on && osd_visible() && (int32_t)(millis() - scroll_next) >= 0) {
+				scroll_next = millis() + 220;
+				scroll_t++;
+				draw_menu();
+			}
+		}
+		uint16_t p = input_pad();
+		if (p != pad_prev) { pad_prev = p; core_write(); }
+	}
+}

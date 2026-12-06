@@ -1,0 +1,724 @@
+// NEXTMegaCD core: MiSTer's MegaCD (srg320) with the Next's I/O.
+//
+//   gen        the Mega Drive: 68000, Z80, VDP, YM2612, PSG, pads (MiSTer)
+//   MCD        the Mega CD: sub 68000, gate array (ASIC) with its graphics
+//              engine, CD controller (CDC), RF5C164 PCM, CD audio (MiSTer;
+//              its word RAM and PCM RAM moved into the SRAM, see below)
+//   host_soc   PicoRV32 control CPU: SD card, menu, loads the BIOS into
+//              SRAM, and is the CD drive (reads CUE/BIN images, answers the
+//              drive's commands, sends sectors: Main_MiSTer's megacd.cpp)
+//   SRAM       BIOS, PRG-RAM, word RAM, PCM RAM, work RAM (map below)
+//   block RAM  VRAM 64 KB, Z80 RAM 8 KB, CDC buffer 16 KB, backup RAM 8 KB
+//
+// Clock: clk_sys is the master clock, 53.8112 MHz (clocks_md.v), for
+// everything here: the console's own enables come from it as in MiSTer.
+//
+// core_cfg (control CPU register 0x1C):
+//   [16] run (0 holds the console in reset)   [17] clear the video RAM while held
+//   [18] PAL                                   [19] pads off (menu open)
+//   [20] swap the joystick ports               [21] Mega Drive pad scan
+//   [22] export (overseas) console             [23] 3-button pads
+// joy_mask (register 0x19) = keyboard pad, MiSTer's SNES order (fw input.c):
+//   [0] R [1] L [2] D [3] U [4] A [5] B [6] X [7] Y [8] L [9] R [10] Select [11] Start
+//
+// SRAM (4 MB, 2M x 16; byte addresses; the 68000's word order: the upper
+// byte is the even one):
+//   0x000000  BIOS, 128 KB (the main CPU's 000000-01FFFF in CD mode)
+//   0x080000  PRG-RAM, 512 KB (sub CPU's 000000-07FFFF)
+//   0x100000  word RAM bank 0, 128 KB  } in 2M mode the main CPU's 200000-
+//   0x120000  word RAM bank 1, 128 KB  } 23FFFF is the two interleaved
+//   0x140000  PCM RAM, 64 KB (byte n in the word n/2: even = low byte)
+//   0x150000  work RAM, 64 KB (main CPU's FF0000-FFFFFF)
+//
+// GPL-3.0
+
+module megacdnext_core #(
+	parameter FW_HEX = "fw.hex"
+)(
+	input         clk_sys,       // 53.8112 MHz
+	input         reset,
+
+	// SRAM
+	output reg [20:0] sram_a = 0,
+	output reg [15:0] sram_dout = 0,
+	output reg    sram_dout_en = 0,
+	input  [15:0] sram_din,
+	output        sram_ce_n,
+	output reg    sram_oe_n = 1,
+	output reg    sram_we_n = 1,
+	output reg    sram_ub_n = 0,
+	output reg    sram_lb_n = 0,
+
+	// SD card
+	output        sd_cs_n,
+	output        sd_cs1_n,
+	output        sd_sclk,
+	output        sd_mosi,
+	input         sd_miso,
+
+	// PS/2
+	input   [1:0] ps2_clk_in,
+	input   [1:0] ps2_dat_in,
+	output  [1:0] ps2_clk_low,
+	output  [1:0] ps2_dat_low,
+
+	// Next keyboard, joysticks, buttons
+	output  [7:0] keyb_row_n,
+	input   [6:0] keyb_col_n,
+	input   [5:0] joy_pins,
+	output        joy_sel,
+	input   [2:0] buttons_n,
+	output        uart_tx,
+
+	// video (to video_md, clk_sys)
+	output  [3:0] vid_r, vid_g, vid_b,
+	output        vid_ce,
+	output        vid_hbl, vid_vbl,
+	output        vid_hs, vid_vs,
+	output        vid_h40, vid_v30,
+	output        io_osd,
+	output        io_strobe,
+	output [15:0] io_din,
+
+	// audio
+	output        audio_l,
+	output        audio_r,
+	output [15:0] pcm_l,
+	output [15:0] pcm_r,
+	output reg    pcm_ce = 0,
+
+	output  [7:0] misc,
+	output [15:0] video_cfg,
+	input  [31:0] vid_dbg1,
+	input  [31:0] vid_dbg2
+);
+
+assign sram_ce_n = 1'b0;
+
+// ------------------------------------------------------------------ control CPU
+wire [55:0] keyb_matrix;
+wire  [5:0] joy_l, joy_r;
+wire  [5:0] ext_l, ext_r;
+wire [31:0] core_cfg;
+wire [21:0] kpad;
+wire        tst_req_t, tst_we;
+reg         tst_ack_t = 0;
+wire [23:1] tst_addr;
+wire [15:0] tst_wdata;
+reg  [15:0] tst_rdata = 0;
+wire        soc_uart_tx, joy_p7;
+wire  [7:0] post_code;
+wire [12:0] hbrm_a;
+wire        hbrm_we, brm_dirty_clr;
+wire  [7:0] hbrm_wd;
+wire  [7:0] hbrm_q;
+reg         brm_dirty = 0;
+wire        cdc_wr;
+wire  [1:0] cdc_kind;
+wire [15:0] cdc_d;
+wire [39:0] cdd_comm, cdd_stat;
+wire        cdd_send, cdd_dm, cdd_rec;
+wire        mcd_rst_n;
+wire        cdda_ready;
+
+reg [2:0] btn_s1 = 0, btn_s2 = 0;
+always @(posedge clk_sys) begin btn_s1 <= ~buttons_n; btn_s2 <= btn_s1; end
+
+wire soc_sd_cs_n, soc_sd_card, soc_flash;
+assign sd_cs_n  = soc_sd_cs_n |  soc_sd_card | soc_flash;
+assign sd_cs1_n = soc_sd_cs_n | ~soc_sd_card | soc_flash;
+
+localparam FW_WORDS = 12288;    // 48 KB, 12 block RAMs (fw_a.hex ... fw_l.hex)
+host_soc #(
+	.FW_HEX   (FW_HEX),
+	.RAM_WORDS(FW_WORDS),
+	.MS_DIV   (53810),          // 53.8112 MHz: 53811 clocks a ms
+	.UART_DIV (466),            // 467 clocks a bit: 115227 baud
+	.STACK    (FW_WORDS * 4)
+) soc (
+	.clk          (clk_sys),
+	.reset        (reset),
+	.io_uio       (),
+	.io_fpga      (),
+	.io_osd       (io_osd),
+	.io_strobe    (io_strobe),
+	.io_din       (io_din),
+	.io_dout      (16'd0),
+	.io_wait      (1'b0),
+	.kbd_mouse_data(), .kbd_mouse_type(), .kbd_mouse_level(), .mouse_buttons(),
+	.sd_cs_n      (soc_sd_cs_n),
+	.sd_card      (soc_sd_card),
+	.sd_flash     (soc_flash),
+	.sd_sclk      (sd_sclk),
+	.sd_mosi      (sd_mosi),
+	.sd_miso      (sd_miso),
+	.ps2_clk_in   (ps2_clk_in),
+	.ps2_dat_in   (ps2_dat_in),
+	.ps2_clk_low  (ps2_clk_low),
+	.ps2_dat_low  (ps2_dat_low),
+	.keyb_matrix  (keyb_matrix),
+	.joy_l        (joy_l),
+	.joy_r        (joy_r),
+	.buttons      (btn_s2),
+	.uart_tx      (soc_uart_tx),
+	.fdd_led      (1'b0),
+	.aga_build    (1'b0),
+	.post_code    (post_code),
+	.trap         (),
+	.misc         (misc),
+	.tst_req_t    (tst_req_t),
+	.tst_ack_t    (tst_ack_t),
+	.tst_addr     (tst_addr),
+	.tst_fast     (),
+	.tst_we       (tst_we),
+	.tst_wdata    (tst_wdata),
+	.tst_rdata    (tst_rdata),
+	.ak_cs(), .ak_wr(), .ak_rd(), .ak_din(), .ak_dout(16'd0), .ak_status(7'd0),
+	.cdda_wr(), .cdda_din(), .cdda_flush(),
+	.joy_raw      ({ext_r[5], ext_l[5], ext_r[4:0], joy_r, ext_l[4:0], joy_l}),
+	.joy_mask     (kpad),
+	.video_cfg    (video_cfg),
+	.core_cfg     (core_cfg),
+	.pad_map      (),
+	.msu_cmd      (), .msu_cmd_t (), .msu_aw (), .msu_aw_t (),
+	.msu_r0       (32'd0), .msu_r1 (32'd0), .msu_r2 (32'd0),
+	.core_status  (vid_dbg1),
+	.core_status2 (vid_dbg2),
+	.cd_dat_wr    (), .cd_dat(), .cd_stat_wr(), .cd_stat(),
+	.cd_comm      (96'd0),
+	.cd_comm_send (1'b0),
+	.cd_dout      (80'd0),
+	.cd_dout_send (1'b0),
+	.cd_dat_req   (1'b0),
+	.cd_reset     (1'b0),
+	.brm_a        (hbrm_a),
+	.brm_we       (hbrm_we),
+	.brm_wd       (hbrm_wd),
+	.brm_q        (hbrm_q),
+	.brm_dirty    (brm_dirty),
+	.brm_dirty_clr(brm_dirty_clr),
+	.cdc_wr       (cdc_wr),
+	.cdc_kind     (cdc_kind),
+	.cdc_d        (cdc_d),
+	.cdd_comm     (cdd_comm),
+	.cdd_send     (cdd_send),
+	.mcd_rst_n    (mcd_rst_n),
+	.cdda_ready   (cdda_ready),
+	.cdd_stat     (cdd_stat),
+	.cdd_dm       (cdd_dm),
+	.cdd_rec      (cdd_rec)
+);
+
+next_keyb keyb (.clk(clk_sys), .row_n(keyb_row_n), .col_n(keyb_col_n), .matrix(keyb_matrix));
+
+wire md_en = core_cfg[21];
+next_joystick #(.SLOT(107621), .STEP(645), .MID(571)) joy   // 2 ms, 12 us at 53.8112 MHz
+(
+	.clk  (clk_sys),
+	.p1(joy_pins[0]), .p2(joy_pins[1]), .p3(joy_pins[2]), .p4(joy_pins[3]), .p6(joy_pins[4]), .p9(joy_pins[5]),
+	.md_en(md_en),
+	.sel  (joy_sel),
+	.p7   (joy_p7),
+	.joy_l(joy_l),
+	.joy_r(joy_r),
+	.ext_l(ext_l),
+	.ext_r(ext_r)
+);
+assign uart_tx = md_en ? joy_p7 : soc_uart_tx;
+
+// ------------------------------------------------------------------ settings
+reg [31:0] cfg = 0;
+always @(posedge clk_sys) cfg <= core_cfg;
+wire run   = cfg[16];
+wire cold  = cfg[17];
+wire pal   = cfg[18];
+wire pads_off = cfg[19];
+wire swap  = cfg[20];
+wire export_ = cfg[22];
+wire j3but = cfg[23];
+
+reg  [3:0] run_s = 0;
+always @(posedge clk_sys) run_s <= {run_s[2:0], run & ~reset};
+wire       rst_n = run_s[3];
+
+// ------------------------------------------------------------------ pads
+// Next sticks: joy = {fire2 (C), fire1 (B), up, down, left, right}; Mega
+// Drive extras ext = {mode, start, A, X, Y, Z}.  MiSTer's order:
+// [0] R [1] L [2] D [3] U [4] A [5] B [6] C [7] Start [8] Mode [9] X [10] Y [11] Z
+function [11:0] md_pad(input [5:0] j, input [5:0] e);
+	md_pad = {e[0], e[1], e[2], e[5], e[4], j[4], j[5], e[3], j[3], j[2], j[1], j[0]};
+endfunction
+// the keyboard pad (SNES order from the firmware): A <- Y, B <- B, C <- A,
+// X <- L, Y <- X, Z <- R, Start, Mode <- Select
+wire [11:0] kp = kpad[11:0];
+wire [11:0] kmd = {kp[9], kp[6], kp[8], kp[10], kp[11], kp[4], kp[5], kp[7], kp[3:0]};
+wire [11:0] pad1 = pads_off ? 12'd0 : md_pad(swap ? joy_l : joy_r, swap ? ext_l : ext_r) | kmd;   // player 1: the right port
+wire [11:0] pad2 = pads_off ? 12'd0 : md_pad(swap ? joy_r : joy_l, swap ? ext_r : ext_l);
+
+// ------------------------------------------------------------------ the Mega Drive
+wire [23:1] GEN_VA;
+wire [15:0] GEN_VDI, GEN_VDO;
+wire        GEN_RNW, GEN_LDS_N, GEN_UDS_N, GEN_AS_N, GEN_DTACK_N, GEN_ASEL_N, GEN_VCLK_CE;
+wire        GEN_CE0_N, GEN_RAS2_N, EXT_ROM_N, EXT_FDC_N, GEN_WRL_N, GEN_WRH_N, GEN_OE_N;
+wire        GEN_RAM_CE_N;
+wire [15:0] GEN_AUDL, GEN_AUDR;
+wire        GEN_CE;
+wire  [1:0] resolution;
+wire        md_busy;                  // SRAM port: the Mega Drive's bus
+reg  [15:0] md_do = 0;                // its read data
+reg  [15:0] md_do_r = 0;
+reg  [15:0] mcd_mix_l = 0, mcd_mix_r = 0;
+
+wire [15:0] MCD_DO;
+wire        MCD_DTACK_N;
+
+gen gen
+(
+	.RESET_N   (rst_n),
+	.MCLK      (clk_sys),
+
+	.VA        (GEN_VA),
+	.VDI       (GEN_VDI),
+	.VDO       (GEN_VDO),
+	.RNW       (GEN_RNW),
+	.LDS_N     (GEN_LDS_N),
+	.UDS_N     (GEN_UDS_N),
+	.AS_N      (GEN_AS_N),
+	.DTACK_N   (GEN_DTACK_N),
+	.ASEL_N    (GEN_ASEL_N),
+	.VCLK_CE   (GEN_VCLK_CE),
+	.CE0_N     (GEN_CE0_N),
+	.RAS2_N    (GEN_RAS2_N),
+	.ROM_N     (EXT_ROM_N),
+	.FDC_N     (EXT_FDC_N),
+	.CART_N    (1'b1),                // no cartridge: the console boots the CD
+	.DISK_N    (1'b0),                // the Mega CD is there
+	.WRL_N     (GEN_WRL_N),
+	.WRH_N     (GEN_WRH_N),
+	.OE_N      (GEN_OE_N),
+
+	.TIME_N    (),
+	.TIME_DI   (16'hFFFF),
+
+	.LOADING   (cold & ~rst_n),       // clears the video RAM
+	.EXPORT    (export_),
+	.PAL       (pal),
+
+	.EXT_SL    (16'd0),
+	.EXT_SR    (16'd0),
+	.EXT_EN    (1'b0),
+
+	.DAC_LDATA (GEN_AUDL),
+	.DAC_RDATA (GEN_AUDR),
+	.DAC_CE    (GEN_CE),
+
+	.RED       (vid_r),
+	.GREEN     (vid_g),
+	.BLUE      (vid_b),
+	.VS        (vid_vs),
+	.HS        (vid_hs),
+	.HBL       (vid_hbl),
+	.VBL       (vid_vbl),
+	.BORDER    (1'b0),
+	.CRAM_DOTS (1'b0),
+	.CE_PIX    (vid_ce),
+	.FIELD     (),
+	.INTERLACE (),
+	.RESOLUTION(resolution),
+	.EN_BGA    (1'b1),
+	.EN_BGB    (1'b1),
+	.EN_SPR    (1'b1),
+
+	.J3BUT     (j3but),
+	.JOY_1     (pad1),
+	.JOY_2     (pad2),
+	.JOY_3     (12'd0),
+	.JOY_4     (12'd0),
+	.JOY_5     (12'd0),
+	.MULTITAP  (3'd0),
+
+	.MOUSE     (25'd0),
+	.MOUSE_OPT (3'd0),
+
+	.GUN_OPT   (1'b0),
+	.GUN_TYPE  (1'b0),
+	.GUN_SENSOR(1'b0),
+	.GUN_A     (1'b0),
+	.GUN_B     (1'b0),
+	.GUN_C     (1'b0),
+	.GUN_START (1'b0),
+
+	.SERJOYSTICK_IN (8'hFF),
+	.SERJOYSTICK_OUT(),
+	.SER_OPT   (2'd0),
+
+	.ENABLE_FM (1'b1),
+	.ENABLE_PSG(1'b1),
+	.EN_HIFI_PCM(1'b0),
+	.LADDER    (1'b1),
+	.LPF_MODE  (2'd0),
+	.OBJ_LIMIT_HIGH(1'b0),
+
+	.RAM_CE_N  (GEN_RAM_CE_N),
+	.RAM_RDY   (~md_busy),
+	.RFS       (),
+	.RFS_RDY   (1'b1),
+
+	.TRANSP_DETECT(),
+
+	.GG_RESET  (1'b0),
+	.GG_EN     (1'b0),
+	.GG_CODE   (129'd0),
+	.GG_AVAILABLE(),
+	.DBG_M68K_A(),
+	.DBG_MBUS_A()
+);
+assign vid_h40 = resolution[0];
+assign vid_v30 = resolution[1];
+
+// the work RAM's data is the one kept when the access ends (as MegaCD.sv)
+reg md_busy_d = 0;
+always @(posedge clk_sys) begin
+	md_busy_d <= md_busy;
+	if (md_busy_d & ~md_busy) md_do_r <= md_do;
+end
+assign GEN_VDI     = !GEN_RAM_CE_N ? md_do_r : MCD_DO;
+assign GEN_DTACK_N = MCD_DTACK_N;
+
+// ------------------------------------------------------------------ the Mega CD
+wire [17:0] PRG_A;
+wire [15:0] PRG_DO;
+wire        PRG_OE_N, PRG_WRL_N, PRG_WRH_N;
+wire        prg_busy;
+reg  [15:0] prg_do = 0;
+wire        MCD_ROM_CE_N;
+
+wire [13:1] BRAM_A;
+wire  [7:0] BRAM_DO;
+reg   [7:0] BRAM_DI = 0;
+wire        BRAM_WE;
+
+wire [15:0] WR0_A, WR1_A, WR0_DO, WR1_DO;
+wire        WR0_WE, WR1_WE, WR0_REQ, WR1_REQ;
+reg         wr0_ack = 0, wr1_ack = 0;
+reg  [15:0] wr_q = 0;
+
+wire [15:0] PCM_AA, PCM_AB;
+wire  [7:0] PCM_DA;
+wire        PCM_WEA, PCM_RDA;
+reg   [7:0] pcm_qa = 0, pcm_qb = 0;
+wire        pcm_rdy;
+
+wire [15:0] MCD_PCM_SL, MCD_PCM_SR, MCD_CDDA_SL, MCD_CDDA_SR;
+
+MCD MCD
+(
+	.RST_N       (rst_n),
+	.CLK         (clk_sys),
+	.ENABLE      (1'b1),
+	.MCD_RST_N   (mcd_rst_n),
+	.PALSW       (pal),
+
+	.EXT_VA      (GEN_VA[17:1]),
+	.EXT_VDI     (GEN_VDO),
+	.EXT_VDO     (MCD_DO),
+	.EXT_AS_N    (GEN_AS_N),
+	.EXT_RNW     (GEN_RNW),
+	.EXT_LDS_N   (GEN_LDS_N),
+	.EXT_UDS_N   (GEN_UDS_N),
+	.EXT_DTACK_N (MCD_DTACK_N),
+	.EXT_ASEL_N  (GEN_ASEL_N),
+	.EXT_VCLK_CE (GEN_VCLK_CE),
+	.EXT_RAS2_N  (GEN_RAS2_N),
+	.EXT_ROM_N   (EXT_ROM_N),
+	.EXT_FDC_N   (EXT_FDC_N),
+
+	.PRG_A       (PRG_A),
+	.PRG_DI      (prg_do),
+	.PRG_DO      (PRG_DO),
+	.PRG_WRL_N   (PRG_WRL_N),
+	.PRG_WRH_N   (PRG_WRH_N),
+	.PRG_OE_N    (PRG_OE_N),
+	.PRG_RFS     (),
+	.PRG_RDY     (~prg_busy),
+
+	.ROM_DI      (md_do),
+	.ROM_CE_N    (MCD_ROM_CE_N),
+	.ROM_RDY     (~md_busy),
+
+	.WRAM0_A     (WR0_A),
+	.WRAM0_DI    (wr_q),
+	.WRAM0_DO    (WR0_DO),
+	.WRAM0_WE    (WR0_WE),
+	.WRAM0_REQ   (WR0_REQ),
+	.WRAM0_ACK   (wr0_ack),
+	.WRAM1_A     (WR1_A),
+	.WRAM1_DI    (wr_q),
+	.WRAM1_DO    (WR1_DO),
+	.WRAM1_WE    (WR1_WE),
+	.WRAM1_REQ   (WR1_REQ),
+	.WRAM1_ACK   (wr1_ack),
+
+	.PCMRAM_A_A  (PCM_AA),
+	.PCMRAM_D_A  (PCM_DA),
+	.PCMRAM_WE_A (PCM_WEA),
+	.PCMRAM_RD_A (PCM_RDA),
+	.PCMRAM_Q_A  (pcm_qa),
+	.PCMRAM_RDY  (pcm_rdy),
+	.PCMRAM_A_B  (PCM_AB),
+	.PCMRAM_Q_B  (pcm_qb),
+
+	.BRAM_A      (BRAM_A),
+	.BRAM_DI     (BRAM_DI),
+	.BRAM_DO     (BRAM_DO),
+	.BRAM_WE     (BRAM_WE),
+
+	.CDD_STAT    (cdd_stat),
+	.CDD_COMM    (cdd_comm),
+	.CDD_SEND    (cdd_send),
+	.CDD_REC     (cdd_rec),
+	.CDD_DM      (cdd_dm),
+
+	.CDC_DATA    (cdc_d),
+	.CDC_DAT_WR  (cdc_wr & (cdc_kind == 2'd1 || cdc_kind == 2'd2)),
+	.CDC_SC_WR   (cdc_wr & (cdc_kind == 2'd3)),
+	.CDC_CDDA_WR (cdc_wr & (cdc_kind == 2'd2)),
+	.CDDA_WR_READY(cdda_ready),
+
+	.PCM_SL      (MCD_PCM_SL),
+	.PCM_SR      (MCD_PCM_SR),
+	.CDDA_SL     (MCD_CDDA_SL),
+	.CDDA_SR     (MCD_CDDA_SR),
+
+	.LED_RED     (),
+	.LED_GREEN   (),
+
+	.GG_RESET    (1'b0),
+	.GG_EN       (1'b0),
+	.GG_CODE     (129'd0),
+	.GG_AVAILABLE(),
+	.DBG_S68K_A  ()
+);
+
+// ------------------------------------------------------------------ backup RAM (8 KB, block RAM)
+// the console's port and the control CPU's (to and from <game>.brm)
+reg [7:0] brm [0:8191];
+always @(posedge clk_sys) begin
+	if (BRAM_WE) brm[BRAM_A] <= BRAM_DO;
+	BRAM_DI <= brm[BRAM_A];
+	if (brm_dirty_clr) brm_dirty <= 0;
+	if (BRAM_WE) brm_dirty <= 1;
+end
+reg [7:0] hbrm_q_r = 0;
+always @(posedge clk_sys) begin
+	if (hbrm_we) brm[hbrm_a] <= hbrm_wd;
+	hbrm_q_r <= brm[hbrm_a];
+end
+assign hbrm_q = hbrm_q_r;
+
+// ------------------------------------------------------------------ SRAM
+// One access at a time: 3 clocks a read (address and OE, the data taken two
+// clocks later: 37 ns), 4 a write (WE low for one clock, 18.6 ns).
+// Its users, each answered as MiSTer's memory answers it:
+//   MD   the Mega Drive's bus: work RAM, and the BIOS for the main CPU (and
+//        the gate array's reads of it); a request is the rise of the read or
+//        write strobe, busy from when it is taken until its data is there
+//        (MiSTer's sdram.sv port 1)
+//   PRG  the sub CPU's PRG-RAM, the same way (port 0)
+//   W0 W1 the word RAM banks: request held until ack, data with the ack
+//   PA   the PCM RAM writes (each rise of the write strobe, queued) and the
+//        sub CPU's reads of it (the byte is kept with its address)
+//   PB   the PCM sound's reads: the byte at its address, fetched again
+//        whenever that changes
+//   HOST the control CPU's port (loading the BIOS, clearing the RAMs)
+// Fixed priority: the PCM's few, time-critical accesses first, then the
+// Mega Drive's bus, the sub CPU, the word RAM, the control CPU.
+localparam [20:0] W_BIOS = 21'h000000, W_PRG = 21'h040000, W_WR0 = 21'h080000, W_WR1 = 21'h090000,
+                  W_PCM  = 21'h0A0000, W_WORK = 21'h0A8000;
+
+// the request edges (sdram.sv's scheme: a strobe that rose and is not yet taken)
+wire md_rd  = (~GEN_RAM_CE_N | ~MCD_ROM_CE_N) & ~GEN_OE_N;
+wire md_wrl = ~GEN_RAM_CE_N & ~GEN_WRL_N;
+wire md_wrh = ~GEN_RAM_CE_N & ~GEN_WRH_N;
+wire md_any = md_rd | md_wrl | md_wrh;
+reg  md_taken = 0, md_bsy = 0;
+wire md_req = md_any & ~md_taken;
+assign md_busy = md_bsy;
+
+wire prg_rd = ~PRG_OE_N;
+wire prg_any = prg_rd | ~PRG_WRL_N | ~PRG_WRH_N;
+reg  prg_taken = 0, prg_bsy = 0;
+wire prg_req = prg_any & ~prg_taken;
+assign prg_busy = prg_bsy;
+
+// PCM RAM writes: each rise of the strobe, into a 4-deep queue
+reg  [1:0] pq_wp = 0, pq_rp = 0;
+reg [15:0] pq_a [0:3];
+reg  [7:0] pq_d [0:3];
+reg        pcm_wea_d = 0;
+wire       pq_empty = pq_wp == pq_rp;
+// the sub CPU's read: valid when held for its address and not written since
+reg [15:0] pa_tag = 0;
+reg        pa_valid = 0;
+reg  [3:0] pa_age = 0;          // clocks since the byte came (Q_A settles into the PCM's DO)
+wire       pa_hit = pa_valid && pa_tag == PCM_AA;
+assign pcm_rdy = pa_hit && pa_age == 4'd15;
+wire       pa_req = PCM_RDA & ~pa_hit;
+// the sound's read
+reg [15:0] pb_tag = 0;
+reg        pb_valid = 0;
+wire       pb_req = ~(pb_valid && pb_tag == PCM_AB);
+
+reg  [1:0] tst_s = 0;
+reg        tst_busy = 0;
+
+localparam C_MD = 0, C_PRG = 1, C_W0 = 2, C_W1 = 3, C_PAW = 4, C_PAR = 5, C_PB = 6, C_HOST = 7;
+localparam S_IDLE = 0, S_RD1 = 1, S_RD2 = 2, S_WR1 = 3, S_WR2 = 4, S_WR3 = 5;
+reg  [2:0] who = 0;
+reg  [2:0] st = S_IDLE;
+reg        sel_hi = 0;
+reg [15:0] acc_tag = 0;
+
+always @(posedge clk_sys) begin
+	wr0_ack <= 0;
+	wr1_ack <= 0;
+	tst_s <= {tst_s[0], tst_req_t};
+	if (tst_s[1] ^ tst_s[0]) tst_busy <= 1;
+
+	// the strobes' ends release their "taken"
+	if (!md_any)  md_taken  <= 0;
+	if (!prg_any) prg_taken <= 0;
+
+	// the PCM write queue
+	pcm_wea_d <= PCM_WEA;
+	if (PCM_WEA && !pcm_wea_d) begin
+		pq_a[pq_wp] <= PCM_AA; pq_d[pq_wp] <= PCM_DA;
+		pq_wp <= pq_wp + 2'd1;
+		if (pa_tag == PCM_AA) pa_valid <= 0;
+		if (pb_tag == PCM_AA) pb_valid <= 0;
+	end
+	if (pa_hit && pa_age != 4'd15) pa_age <= pa_age + 4'd1;
+
+	// (as SNESNext's: a read sets the address and OE and takes the data two
+	// clocks later; a write sets address and data, then WE low for a clock,
+	// then high with the data held a clock more)
+	case (st)
+	S_IDLE: begin
+		sram_oe_n <= 1; sram_we_n <= 1; sram_dout_en <= 0;
+		sram_ub_n <= 0; sram_lb_n <= 0;
+		if (!pq_empty) begin
+			who <= C_PAW;
+			sram_a <= W_PCM + pq_a[pq_rp][15:1];
+			sram_dout <= {pq_d[pq_rp], pq_d[pq_rp]};
+			sram_ub_n <= ~pq_a[pq_rp][0]; sram_lb_n <= pq_a[pq_rp][0];
+			sram_dout_en <= 1;
+			pq_rp <= pq_rp + 2'd1;
+			st <= S_WR1;
+		end
+		else if (pb_req) begin
+			who <= C_PB; acc_tag <= PCM_AB; sel_hi <= PCM_AB[0];
+			sram_a <= W_PCM + PCM_AB[15:1]; sram_oe_n <= 0; st <= S_RD1;
+		end
+		else if (pa_req) begin
+			who <= C_PAR; acc_tag <= PCM_AA; sel_hi <= PCM_AA[0];
+			sram_a <= W_PCM + PCM_AA[15:1]; sram_oe_n <= 0; st <= S_RD1;
+		end
+		else if (md_req) begin
+			who <= C_MD; md_taken <= 1; md_bsy <= 1;
+			sram_a <= !GEN_RAM_CE_N ? W_WORK + GEN_VA[15:1] : W_BIOS + GEN_VA[16:1];
+			if (md_rd) begin sram_oe_n <= 0; st <= S_RD1; end
+			else begin
+				sram_dout <= GEN_VDO; sram_dout_en <= 1;
+				sram_ub_n <= ~md_wrh; sram_lb_n <= ~md_wrl;
+				st <= S_WR1;
+			end
+		end
+		else if (prg_req) begin
+			who <= C_PRG; prg_taken <= 1; prg_bsy <= 1;
+			sram_a <= W_PRG + PRG_A;
+			if (prg_rd) begin sram_oe_n <= 0; st <= S_RD1; end
+			else begin
+				sram_dout <= PRG_DO; sram_dout_en <= 1;
+				sram_ub_n <= PRG_WRH_N; sram_lb_n <= PRG_WRL_N;
+				st <= S_WR1;
+			end
+		end
+		else if (WR0_REQ && !wr0_ack) begin
+			who <= C_W0;
+			sram_a <= W_WR0 + WR0_A;
+			if (!WR0_WE) begin sram_oe_n <= 0; st <= S_RD1; end
+			else begin sram_dout <= WR0_DO; sram_dout_en <= 1; st <= S_WR1; end
+		end
+		else if (WR1_REQ && !wr1_ack) begin
+			who <= C_W1;
+			sram_a <= W_WR1 + WR1_A;
+			if (!WR1_WE) begin sram_oe_n <= 0; st <= S_RD1; end
+			else begin sram_dout <= WR1_DO; sram_dout_en <= 1; st <= S_WR1; end
+		end
+		else if (tst_busy) begin
+			who <= C_HOST;
+			sram_a <= tst_addr[21:1];
+			if (!tst_we) begin sram_oe_n <= 0; st <= S_RD1; end
+			else begin sram_dout <= tst_wdata; sram_dout_en <= 1; st <= S_WR1; end
+		end
+	end
+	S_RD1: st <= S_RD2;
+	S_RD2: begin
+		st <= S_IDLE;
+		sram_oe_n <= 1;
+		case (who)
+			C_MD:   begin md_do <= sram_din; md_bsy <= 0; end
+			C_PRG:  begin prg_do <= sram_din; prg_bsy <= 0; end
+			C_W0:   begin wr_q <= sram_din; wr0_ack <= 1; end
+			C_W1:   begin wr_q <= sram_din; wr1_ack <= 1; end
+			C_PB:   begin pcm_qb <= sel_hi ? sram_din[15:8] : sram_din[7:0]; pb_tag <= acc_tag; pb_valid <= 1; end
+			C_PAR:  begin pcm_qa <= sel_hi ? sram_din[15:8] : sram_din[7:0]; pa_tag <= acc_tag; pa_valid <= 1; pa_age <= 0; end
+			default: begin tst_rdata <= sram_din; tst_busy <= 0; tst_ack_t <= tst_req_t; end
+		endcase
+	end
+	S_WR1: begin sram_we_n <= 0; st <= S_WR2; end
+	S_WR2: begin sram_we_n <= 1; st <= S_WR3; end
+	S_WR3: begin
+		sram_dout_en <= 0;
+		st <= S_IDLE;
+		case (who)
+			C_MD:   md_bsy <= 0;
+			C_PRG:  prg_bsy <= 0;
+			C_W0:   wr0_ack <= 1;
+			C_W1:   wr1_ack <= 1;
+			C_HOST: begin tst_busy <= 0; tst_ack_t <= tst_req_t; end
+			default: ;
+		endcase
+	end
+	default: st <= S_IDLE;
+	endcase
+	if (!rst_n) begin md_bsy <= 0; prg_bsy <= 0; pb_valid <= 0; pa_valid <= 0; pq_rp <= pq_wp; end
+end
+
+// ------------------------------------------------------------------ audio
+// MegaCD.sv's default mix: the Mega CD's PCM and CD audio at half each, then
+// half of that with half of the Mega Drive's own
+always @(posedge clk_sys) begin
+	mcd_mix_l <= {MCD_PCM_SL[15], MCD_PCM_SL[15:1]} + {MCD_CDDA_SL[15], MCD_CDDA_SL[15:1]};
+	mcd_mix_r <= {MCD_PCM_SR[15], MCD_PCM_SR[15:1]} + {MCD_CDDA_SR[15], MCD_CDDA_SR[15:1]};
+end
+reg [15:0] al = 0, ar = 0;
+always @(posedge clk_sys) begin
+	al <= {GEN_AUDL[15], GEN_AUDL[15:1]} + {mcd_mix_l[15], mcd_mix_l[15:1]};
+	ar <= {GEN_AUDR[15], GEN_AUDR[15:1]} + {mcd_mix_r[15], mcd_mix_r[15:1]};
+end
+assign pcm_l = al;
+assign pcm_r = ar;
+
+// 48 kHz from 53.8112 MHz (27 x 285/143): add 286, wrap at 320625 (exact)
+reg [18:0] aacc = 0;
+always @(posedge clk_sys) begin
+	pcm_ce <= 0;
+	if (aacc >= 19'd320625 - 19'd286) begin aacc <= aacc + 19'd286 - 19'd320625; pcm_ce <= 1; end
+	else aacc <= aacc + 19'd286;
+end
+
+sigma_delta dac_l (.clk(clk_sys), .din(pcm_l), .dout(audio_l));
+sigma_delta dac_r (.clk(clk_sys), .din(pcm_r), .dout(audio_r));
+
+endmodule

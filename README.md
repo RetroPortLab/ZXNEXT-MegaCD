@@ -1,0 +1,187 @@
+# NEXTMegaCD: Mega Drive + Mega CD for the ZX Spectrum Next KS3
+
+NEXTMegaCD turns a ZX Spectrum Next KS3 (board Issue 5) into a Mega Drive with
+a Mega CD attached. It runs as a core of its own, started from the Next's
+"Select Core" screen, with its own on-screen menu for choosing discs and
+settings. It is a port of MiSTer's MegaCD core (by srg320, on the Genesis
+core by Gregory Estrade and Sorgelig) to the Next, by Mike Cottrell (Retro
+Port Lab).
+
+![NEXTMegaCD](assets/core_megacd.png)
+
+> **Status: 0.1, the first build.** Everything is written, but it has not
+> been built or run on a Next yet. The big question is whether the whole
+> Mega CD fits the KS3's FPGA (an XC7A35T, which SNESNext already fills to
+> 97 %): two 68000s, the Mega Drive's VDP and sound, and the Mega CD's gate
+> array, CD controller and PCM sound. The first build answers it; see
+> [Fitting the FPGA](#fitting-the-fpga).
+
+## Contents
+
+- [What it does](#what-it-does)
+- [What you need](#what-you-need)
+- [Installing](#installing)
+- [Using it](#using-it)
+- [The menu](#the-menu)
+- [Controls](#controls)
+- [Fitting the FPGA](#fitting-the-fpga)
+- [Building from source](#building-from-source)
+- [How it works](#how-it-works)
+- [Licence](#licence)
+
+## What it does
+
+- The Mega Drive: 68000, Z80, VDP, YM2612 and PSG, from MiSTer's core.
+- The Mega CD: the sub 68000, the gate array with its graphics engine
+  (rotation and scaling), the CD controller, the RF5C164 PCM sound, and CD
+  audio tracks.
+- Discs as `.cue` + `.bin`: one `.bin` for the whole disc, or one per track.
+  Data tracks of 2048 or 2352 bytes a sector. (No `.chd` yet.)
+- The Mega CD BIOS from the SD card (`boot.rom`; not included), with a
+  `cd_bios.rom` next to a disc used for that disc instead.
+- The backup RAM (game saves) kept in `\megacd\backup.brm`, written a moment
+  after a game saves.
+- Region: from the BIOS, or set to USA, Europe or Japan.
+- Multi-disc games: choosing another disc from the same folder swaps the
+  disc in the running console, as opening the tray would.
+- HDMI at 720 x 480 (the default) or 1280 x 720, with sound; VGA at 31 kHz,
+  or 15 kHz RGB for a SCART television. H32 and H40 modes fill the same
+  width, as on a television. Scanlines at 25, 50 or 75 %.
+- Two joystick ports: Mega Drive 3- and 6-button pads, or Atari-style sticks;
+  the Next's keyboard or a PS/2 keyboard.
+
+## What you need
+
+- A ZX Spectrum Next KS3, board Issue 5, with 4 MB of RAM.
+- An SD card with the Next's system on it, as you already use.
+- An HDMI or VGA screen.
+- A Mega Drive pad (6-button is best) or a joystick; the keyboard also works.
+- A Mega CD BIOS and your own disc images. None are included.
+
+## Installing
+
+1. Copy the release's `machines\megacd` folder to `\machines\megacd` on the
+   Next's SD card (`core3.bit`, `core.cfg` and `core.nxi`).
+2. Copy the release's `megacd` folder to the root of the card, as `\megacd`.
+   **This folder must exist.** The core keeps its settings and the backup RAM
+   there and does not create it.
+3. Put the BIOS in `\megacd` as `boot.rom`.
+4. Put your discs in `\megacd`, one folder per game is tidiest.
+5. Open the Next's **Select Core** screen and choose **Mega CD**.
+
+| Path | What it is |
+| --- | --- |
+| `\machines\megacd\core3.bit`, `core.cfg`, `core.nxi` | The core, its name and its picture for the cores screen |
+| `\megacd\boot.rom` | The Mega CD BIOS (not included) |
+| `\megacd\<game>\<game>.cue`, `.bin` | A disc |
+| `\megacd\<game>\cd_bios.rom` | A BIOS for that game only (optional) |
+| `\megacd\nextmegacd.cfg` | Settings, written by the core |
+| `\megacd\backup.brm` | The backup RAM, written by the core |
+
+## Using it
+
+1. Start **Mega CD** from the Select Core screen. The console starts with the
+   last disc (or the BIOS's own screen if there is none) and the menu opens if
+   no disc is in.
+2. Choose **Disc**, move to a `.cue` and press Enter or fire. The console
+   starts with it.
+3. To get back to the menu at any time, press the Next's **Drive** button,
+   **Extend + Enter**, **F12** on a PS/2 keyboard, or **Start + Z** on a
+   6-button Mega Drive pad. The same again closes it.
+4. **Reset console** restarts; **Eject disc** takes the disc out.
+
+## The menu
+
+| Item | What it does |
+| --- | --- |
+| Disc | Opens the disc list (`.cue` files) |
+| Eject disc | Takes the disc out (the BIOS's CD player then shows no disc) |
+| Reset console | Restarts the console |
+| Controls | Mega Drive pads on or off, 3- or 6-button pads for games, which port is player 1 |
+| Region | Auto (as the BIOS says), USA, Europe (PAL 50 Hz) or Japan |
+| Aspect ratio | At 720p: 4:3, or wider. 480p is always 4:3 |
+| Scanlines | Off, 25 %, 50 % or 75 % |
+| HDMI audio | On, or off to send plain DVI |
+| HDMI video | 480p, or 720p (the VGA connector is off at 720p) |
+| VGA | As the Next is set up, 31 kHz, or 15 kHz RGB |
+| Start last disc | Starts the last disc at power-on |
+| Exit menu | Back to the game |
+
+## Controls
+
+A Mega Drive pad works as itself. Keyboard (cursor keys move):
+
+| Mega Drive | Key |
+| --- | --- |
+| A | A |
+| B | Z |
+| C | X |
+| X | Q |
+| Y | S |
+| Z | W |
+| Start | Enter |
+| Mode | Space or Tab |
+
+The Next's **NMI** button resets the console; holding its **Reset** button for
+two seconds goes back to NextZXOS.
+
+## Fitting the FPGA
+
+The KS3's XC7A35T has 20,800 LUTs and 50 block RAMs. Rough figures for this
+design, from Yosys runs of MiSTer's code scaled by how SNESNext's parts came
+out in Vivado:
+
+| Part | LUTs (estimate) |
+| --- | --- |
+| Two 68000s (fx68k) | 5,000 - 7,000 |
+| Mega CD gate array (ASIC) | 3,000 - 4,000 |
+| VDP | 3,000 - 3,500 |
+| YM2612, PSG, Z80 | 3,500 - 4,000 |
+| PCM, CD controller, CD audio | 1,500 - 2,000 |
+| Next side: control CPU, video, HDMI, menu | 5,300 |
+
+That is 21,000 to 26,000 against 20,800: it may well not fit as it stands.
+The build writes `vivado\build\utilization_synth_hier.rpt` before it places,
+so even a build that fails to place says exactly how big each part is.
+
+What then, in order:
+
+1. Trims that cost nothing: the control CPU without its divider and barrel
+   shifter, the Mega Drive's unused input devices and audio filters, the
+   cheat engine.
+2. Bigger ones: the 15 kHz RGB output, 720p.
+3. The plan from the start: the Mega Drive in the FPGA and the Mega CD side
+   on the Next's Raspberry Pi Zero, linked over its GPIO.
+
+Block RAM is planned to fit: the word RAM (256 KB) and PCM RAM (64 KB), which
+MiSTer keeps in block RAM, are in the KS3's SRAM here.
+
+## Building from source
+
+Double-click `build_all_0.1.bat` (Vivado 2020.2 or newer, the free edition).
+It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
+(a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
+`release\NEXTMegaCD_0.1.zip`.
+
+The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
+need clang and ld.lld: `make -C fw`.
+
+## How it works
+
+- `rtl/` is MiSTer's MegaCD core: `GEN` the Mega Drive, `MCD` the Mega CD,
+  `FX68K` the 68000. Changes for the Next: `next_ram.vhd` replaces Altera's
+  block RAMs; the gate array's word RAM and the PCM's RAM ports wait for the
+  SRAM (`MCD/ASIC.vhd`, `MCD/PCM.vhd`, `MCD/MCD.vhd`, marked NEXTMegaCD).
+- `next/megacdnext_core.v` joins them: one SRAM controller for the BIOS,
+  PRG-RAM, word RAM, PCM RAM and work RAM; the backup RAM; the pads.
+- `next/clocks_md.v`: the master clock is 53.811 MHz, 0.22 % above a real
+  NTSC console's, so that a console line is exactly two 480p lines or three
+  720p lines and the picture needs no frame buffer (`next/video_md.v`).
+- `fw/` is the control CPU's firmware. `fw/mcd.c` plays the CD drive the way
+  MiSTer's ARM side does (Main_MiSTer's `megacdd.cpp`): it answers the drive
+  commands, reads sectors from the `.bin` files and feeds the CD controller.
+
+## Licence
+
+GPL-3.0, as MiSTer's core: see `LICENSE` and `rtl/LICENSE.MiSTer`. The Mega CD
+BIOS and games are not included and are not covered by it.
