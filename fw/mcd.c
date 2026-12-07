@@ -41,7 +41,7 @@ typedef struct {
 	uint8_t file;           // which FILE line of the .cue (0 the first)
 } track_t;
 
-#define MAX_TRACKS 99
+#define MAX_TRACKS 95       // (0.26: was 99, for 64 bytes of stack; no Mega CD disc has so many)
 static track_t trk[MAX_TRACKS + 1];
 static int ntrk;                 // toc.last
 static int32_t toc_end;

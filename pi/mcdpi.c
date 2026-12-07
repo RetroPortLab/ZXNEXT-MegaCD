@@ -37,9 +37,10 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     2           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     3           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
-#define NSLOT     4           // decoded hunks kept
+#define NSLOT     8           // decoded hunks kept (0.26: 8, was 4)
+#define AHEAD     3           // hunks read ahead of the one playing (0.26: 3, was 1)
 
 static struct termios tio_saved;
 static int tio_ok;
@@ -224,7 +225,10 @@ static void serve_sector(int32_t lba)
 			if (audio) for (int i = 0; i < 2352; i += 2) { o[i] = src[i + 1]; o[i + 1] = src[i]; }   // CHD keeps CD audio big-endian
 			else if (trk[t].type == 2) memcpy(o, src, 2352);
 			else memcpy(o + 16, src, 2048);
-			if (find_slot(h + 1) < 0) { pref = h + 1; pthread_cond_broadcast(&cv); }
+			// the first of the next AHEAD hunks not decoded yet: the .chd's bytes
+			// come in at the line's pace, so a hunk late now and then is caught up
+			for (int k = 1; k <= AHEAD; k++)
+				if (find_slot(h + k) < 0) { if (dec_hunk != h + k) { pref = h + k; pthread_cond_broadcast(&cv); } break; }
 		}
 	}
 	pthread_mutex_unlock(&mx);
