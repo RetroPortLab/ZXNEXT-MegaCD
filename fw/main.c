@@ -12,7 +12,7 @@
 #include "fatfs/ff.h"
 #include "mcd.h"
 
-#define VERSION "NEXTMegaCD 0.26"
+#define VERSION "NEXTMegaCD 0.27"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -81,7 +81,6 @@ static uint8_t aboost;           // audio boost 0..2
 static uint32_t cfg_shadow;      // core_cfg
 static int running;              // the BIOS is loaded and the console runs
 static uint8_t bios_region;      // the BIOS's own: 1 USA, 2 Europe, 3 Japan
-static char bios_dir[128];       // the folder the BIOS came from ("" /megacd)
 static uint8_t cart_in;          // a Mega Drive cartridge is loaded (disc_path is its file)
 static uint8_t cart_region;      // its own: 1 USA, 2 Europe, 3 Japan, 0 unknown
 
@@ -340,7 +339,6 @@ static int bios_load(const char *dir)
 	}
 	f_close(&f);
 	if (a < 0x10000) { strlcpy_(status_msg, "The BIOS file is too short", sizeof(status_msg)); return 0; }
-	strlcpy_(bios_dir, which == 2 ? dir : "", sizeof(bios_dir));
 	printf_("bios: %u KB, region %u\n", (unsigned)(a >> 10), bios_region);
 	return 1;
 }

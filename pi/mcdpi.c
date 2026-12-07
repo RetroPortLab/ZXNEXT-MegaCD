@@ -25,6 +25,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,7 +39,7 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     3           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     4           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
 #define NSLOT     8           // decoded hunks kept (0.26: 8, was 4)
 #define AHEAD     3           // hunks read ahead of the one playing (0.26: 3, was 1)
@@ -423,6 +425,17 @@ int main(void)
 	pthread_t th;
 	pthread_create(&th, 0, decoder, 0);
 	pthread_create(&th, 0, server, 0);
+	// 0.27: the sector server and this reader before the decoder, in real
+	// time if Linux lets us (root), and never paged out: a sector late by a
+	// few ms makes the CD audio skip (its buffer holds two)
+	{
+		struct sched_param sp;
+		sp.sched_priority = 20;
+		pthread_setschedparam(th, SCHED_FIFO, &sp);
+		sp.sched_priority = 30;
+		pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+		mlockall(MCL_CURRENT | MCL_FUTURE);
+	}
 	pthread_create(&th, 0, watchdog, 0);
 
 	// packets from the core

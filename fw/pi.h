@@ -15,6 +15,7 @@ uint32_t pi_get32(void);
 void pi_service(void);
 // lba's sector: 1 = it has gone to the CD controller; 0 = not yet (asked for
 // now if ask and nothing is on its way)
+int  pi_state(void);     // 0.27: 1 the sector asked for is here, 2 none asked for, 0 on its way
 int  pi_sector(int32_t lba, int ask);
 void pi_drop(void);     // a sector on its way is not wanted (a seek, a pause)
 

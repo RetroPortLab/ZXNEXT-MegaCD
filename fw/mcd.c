@@ -616,6 +616,15 @@ void mcd_poll(void)
 		has_command = 1;
 	}
 	uint32_t now = millis();
+	// 0.27, CD audio from a .chd: the tick at once when the sector asked for
+	// is in (it went into the audio buffer as it came) or when the buffer
+	// has room and none is asked for: a sector takes 8 ms on the line, so
+	// with 10 ms ticks one late by 2 ms cost a whole tick, and the audio
+	// came at 50 sectors a second, not 75: it skipped
+	if (is_chd && !is_data && status == CD_STAT_PLAY && latency == 0) {
+		int st = pi_state();
+		if (st == 1 || (st == 2 && cdda_room)) next = now;
+	}
 	if ((int32_t)(now - next) < 0) return;
 	if (!is_data && status == CD_STAT_PLAY && latency == 0) { next = now + 10; adj = 0; }
 	else { next = now + 13 + (!adj ? 1 : 0); if (++adj >= 3) adj = 0; }
