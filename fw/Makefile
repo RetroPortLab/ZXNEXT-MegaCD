@@ -13,7 +13,12 @@ FWWORDS := 13312
 LDS     := link.ld
 OBJS    := $(patsubst %.c,$(B)/%.o,$(SRCS)) $(B)/start.o
 
-all: $(B)/fw.hex
+all: $(B)/fw.hex check-nomul
+
+# (0.23: every object is rebuilt when this file changes: 0.21 changed -march
+# and kept older objects with multiply instructions, which the CPU without
+# a multiplier runs as something else, and the SD card was not read)
+$(OBJS): Makefile
 
 $(B)/%.o: %.c $(wildcard *.h fatfs/*.h)
 	@mkdir -p $(dir $@)
@@ -46,3 +51,7 @@ $(B)/fw.hex: $(B)/fw.bin
 
 clean:
 	rm -rf build build_sim
+
+# 0.23: the CPU has no multiplier, so no M instruction may be in the code
+check-nomul: $(B)/fw.elf
+	@n=$$(llvm-objdump -d --mattr=+m $< | grep -cP '\t(mul|div|rem)[a-z]*\t'); if [ $$n -ne 0 ]; then echo "firmware has $$n M instructions"; exit 1; fi
