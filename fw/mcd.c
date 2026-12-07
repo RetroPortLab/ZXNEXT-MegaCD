@@ -5,8 +5,10 @@
 // drive commands the Mega CD's sub CPU sends through the gate array's CDD
 // port, and feeds sectors to the CD controller (CDC) and the CD audio.  This
 // is the same work for the control CPU, ported to C and FatFs: CUE sheets
-// with one BIN for the whole disc or one per track (no CHD), data tracks of
-// 2048 or 2352 bytes a sector, audio tracks as raw 16-bit stereo.
+// with one BIN for the whole disc or one per track, data tracks of 2048 or
+// 2352 bytes a sector, audio tracks as raw 16-bit stereo.  0.20: CHD discs
+// too, decoded by the Next's Pi accelerator (pi.c): the Pi sends each sector
+// whole and the FPGA hands it to the CD controller.
 //
 // The hardware side (next/host_soc.v): register 0x30 takes the CDC's words,
 // 0x31/0x32 the drive's command and status.
@@ -16,6 +18,7 @@
 #include "hw.h"
 #include "fatfs/ff.h"
 #include "mcd.h"
+#include "pi.h"
 
 #define CDC_WORD   REG(0x30)   // W: [15:0] word, [17:16] 1 data, 2 CD audio, 3 subcode
 #define CDD_IN     REG(0x31)   // R: [31] command, [30] reset, [29] CD audio has room, [7:0] command 39:32
@@ -44,6 +47,7 @@ static int ntrk;                 // toc.last
 static int32_t toc_end;
 static uint16_t sector_size;     // the data track's
 static int loaded;
+static uint8_t is_chd;           // 0.20: the disc is a .chd, read through the Pi
 static char cue_path[PATH_LEN];
 static char pathbuf[PATH_LEN];    // a track file's path, while it is opened (one at a time)
 static FIL fdata;                // the data track (the first file)
@@ -242,8 +246,23 @@ int mcd_load(const char *cue, const char **why)
 	UINT n;
 	mcd_unload();
 	strlcpy_(cue_path, cue, sizeof(cue_path));
+	const char *ext = strrchr(cue, '.');
+	if (ext && !strcasecmp(ext, ".chd")) {
+		// the table of contents from the Pi: per track type, start, end
+		if (f_open(&fdata, cue, FA_READ) != FR_OK) { *why = "Can't open the .chd"; return 0; }
+		if (!pi_open(&fdata, secbuf, why)) { f_close(&fdata); return 0; }
+		ntrk = pi_getb();
+		if (ntrk > MAX_TRACKS) ntrk = MAX_TRACKS;
+		for (int i = 0; i < ntrk; i++) { trk[i].type = pi_getb(); trk[i].start = pi_get32(); trk[i].end = pi_get32(); }
+		if (!ntrk) { f_close(&fdata); *why = "No tracks in the .chd"; return 0; }
+		toc_end = trk[ntrk - 1].end;
+		sector_size = 2352;
+		is_chd = 1;
+	}
+	else {
 	if (!load_cue(why)) return 0;
 	if (!cue_file_path(0, p) || f_open(&fdata, p, FA_READ) != FR_OK) { *why = "Can't open the .bin"; return 0; }
+	}
 	if (!sector_size) {
 		f_read(&fdata, secbuf, 16, &n);
 		sector_size = (n == 16 && !memcmp(secbuf, "SEGADISCSYSTEM", 14)) ? 2048 : 2352;
@@ -263,6 +282,8 @@ void mcd_unload(void)
 	if (faud_file >= 0) f_close(&faud);
 	faud_file = -1;
 	loaded = 0;
+	is_chd = 0;
+	pi_drop();
 	ntrk = 0;
 	toc_end = 0;
 	memset(trk, 0, sizeof(trk));
@@ -279,7 +300,8 @@ static void seek_lba(int32_t l, int play)
 	while (trk[i].end <= l && i < ntrk) i++;
 	idx = i;
 	if (l < trk[i].start) l = trk[i].start;
-	if (i < ntrk) {
+	if (is_chd) pi_drop();
+	else if (i < ntrk) {
 		if (trk[i].type) f_lseek(&fdata, (FSIZE_t)l * sector_size);
 		else if (open_audio(trk[i].file)) f_lseek(&faud, (FSIZE_t)l * 2352 - trk[i].offset);
 	}
@@ -298,6 +320,7 @@ void mcd_reset(void)
 	// give up on the drive.  update() turns it into NO_DISC 10 ticks later.)
 	status = CD_STAT_STOP;
 	audio_off = 0;
+	pi_drop();
 	memset(stat, 0, sizeof(stat));
 	stat[9] = 0xF;
 }
@@ -497,8 +520,34 @@ static void sector_audio(void)
 	}
 }
 
+// 0.20, CHD: lba's sector from the Pi (1 = it has gone to the CD controller;
+// it was asked for a tick ago, see chd_ahead), or silence for an audio
+// track's pregap
+static int chd_play(void)
+{
+	int audio = !trk[idx].type;
+	if (audio && lba < trk[idx].start) {
+		if (!cdda_room) return 0;
+		send_zero(2352, KIND_CDDA);
+		return 1;
+	}
+	if (audio) is_data = 0;
+	return pi_sector(lba, !audio || cdda_room);
+}
+
+// ask for the next sector now, so it is there by the next tick (audio only
+// when its buffer has room for it: it goes in as it comes)
+static void chd_ahead(void)
+{
+	if (status != CD_STAT_PLAY || idx >= ntrk) return;
+	int audio = !trk[idx].type;
+	if (audio && (lba < trk[idx].start || !cdda_room)) return;
+	pi_sector(lba, 1);
+}
+
 static void update(void)
 {
+	if (is_chd && status != CD_STAT_PLAY) pi_drop();
 	if (status == CD_STAT_STOP || status == 0x0E || status == CD_STAT_OPEN) {
 		if (latency > 0) { latency--; return; }
 		if (!loaded) status = CD_STAT_NO_DISC;
@@ -510,8 +559,9 @@ static void update(void)
 	else if (status == CD_STAT_PLAY) {
 		if (latency > 0) { latency--; return; }
 		if (idx >= ntrk) { status = CD_STAT_END; return; }
-		if (!trk[idx].type && !cdda_room) return;         // the CD audio buffer is full: next time
-		if (trk[idx].type) sector_data();
+		if (is_chd) { if (!chd_play()) return; }
+		else if (!trk[idx].type && !cdda_room) return;    // the CD audio buffer is full: next time
+		else if (trk[idx].type) sector_data();
 		else {
 			if (lba >= trk[idx].start) is_data = 0;
 			sector_audio();
@@ -520,9 +570,10 @@ static void update(void)
 		if (lba >= trk[idx].end) {
 			idx++;
 			is_data = 1;
-			if (idx < ntrk && !trk[idx].type && open_audio(trk[idx].file))
+			if (!is_chd && idx < ntrk && !trk[idx].type && open_audio(trk[idx].file))
 				f_lseek(&faud, (FSIZE_t)trk[idx].start * 2352 - trk[idx].offset);
 		}
+		if (is_chd) chd_ahead();
 	}
 	else if (status == 3) {           // scan
 		lba += scan_off;
@@ -536,7 +587,8 @@ static void update(void)
 			else lba = 0;
 		}
 		is_data = trk[idx].type;
-		if (trk[idx].type) f_lseek(&fdata, (FSIZE_t)lba * sector_size);
+		if (is_chd) ;
+		else if (trk[idx].type) f_lseek(&fdata, (FSIZE_t)lba * sector_size);
 		else if (open_audio(trk[idx].file)) f_lseek(&faud, (FSIZE_t)lba * 2352 - trk[idx].offset);
 	}
 }
@@ -550,6 +602,7 @@ void mcd_poll(void)
 	static uint8_t adj;
 	uint32_t in = CDD_IN;
 	cdda_room = (in >> 29) & 1;
+	if (is_chd) pi_service();
 	if (in & (3u << 30)) {
 		uint32_t lo = CDD_CMD;
 		if (in & (1u << 30)) {

@@ -418,3 +418,12 @@ set_property SLEW FAST [get_ports vgaclkn_o]
 set_property PACKAGE_PIN B13 [get_ports vsync_o]
 set_property IOSTANDARD LVCMOS33 [get_ports vsync_o]
 set_property DRIVE 8 [get_ports vsync_o]
+
+# 0.20: the Pi accelerator's serial line (CHD discs). The Next's own core
+# calls these accel_io[14] (the Pi's GPIO 14, TXD) and accel_io[15] (GPIO 15, RXD).
+set_property PACKAGE_PIN N17 [get_ports pi_rx_i]
+set_property IOSTANDARD LVCMOS33 [get_ports pi_rx_i]
+set_property PULLUP true [get_ports pi_rx_i]
+set_property PACKAGE_PIN M17 [get_ports pi_tx_o]
+set_property IOSTANDARD LVCMOS33 [get_ports pi_tx_o]
+set_property DRIVE 4 [get_ports pi_tx_o]

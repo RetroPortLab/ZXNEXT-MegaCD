@@ -8,3 +8,6 @@ release/
 
 # the Mega CD BIOS: never in the repository
 *.rom
+
+# the Pi program's build (pi/Makefile)
+pi/build/

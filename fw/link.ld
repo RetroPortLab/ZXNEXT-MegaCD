@@ -1,5 +1,5 @@
-/* NEXTMegaCD control CPU: 48 KB block RAM at 0 */
-MEMORY { RAM (rwx) : ORIGIN = 0x00000000, LENGTH = 48K }
+/* NEXTMegaCD control CPU: 52 KB block RAM at 0 (0.20: was 48 KB) */
+MEMORY { RAM (rwx) : ORIGIN = 0x00000000, LENGTH = 52K }
 SECTIONS {
 	.text : { *(.text.start) *(.text*) *(.rodata*) *(.srodata*) } > RAM
 	.data : { *(.data*) *(.sdata*) } > RAM

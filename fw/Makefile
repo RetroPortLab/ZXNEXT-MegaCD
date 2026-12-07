@@ -6,10 +6,10 @@ OBJCOPY := llvm-objcopy
 TARGET  := --target=riscv32-unknown-elf -march=rv32ic_zmmul -mabi=ilp32
 CFLAGS  := $(TARGET) -Oz -ffreestanding -fno-common -fno-strict-aliasing -ffunction-sections -fdata-sections \
            $(EXTRA) -Wall -Wno-unused-function -Wno-initializer-overrides -Wno-empty-body -I. -Ifatfs -Iinclude
-SRCS    := main.c mcd.c lib.c sd.c osd.c input.c fatfs/ff.c fatfs/ffunicode.c
+SRCS    := main.c mcd.c pi.c lib.c sd.c osd.c input.c fatfs/ff.c fatfs/ffunicode.c
 B       ?= build
-# 48 KB in 12 block RAMs of 1K x 32 (fw_a.hex ... fw_l.hex)
-FWWORDS := 12288
+# 52 KB in 13 block RAMs of 1K x 32 (fw_a.hex ... fw_m.hex; 0.20: was 48 KB)
+FWWORDS := 13312
 LDS     := link.ld
 OBJS    := $(patsubst %.c,$(B)/%.o,$(SRCS)) $(B)/start.o
 

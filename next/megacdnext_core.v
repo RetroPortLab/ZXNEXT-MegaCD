@@ -76,6 +76,8 @@ module megacdnext_core #(
 	output        joy_sel,
 	input   [2:0] buttons_n,
 	output        uart_tx,
+	input         pi_rx,         // 0.20: the Pi accelerator's serial line (CHD discs)
+	output        pi_tx,
 
 	// video (to video_md, clk_sys)
 	output  [3:0] vid_r, vid_g, vid_b,
@@ -136,7 +138,7 @@ wire soc_sd_cs_n, soc_sd_card, soc_flash;
 assign sd_cs_n  = soc_sd_cs_n |  soc_sd_card | soc_flash;
 assign sd_cs1_n = soc_sd_cs_n | ~soc_sd_card | soc_flash;
 
-localparam FW_WORDS = 12288;    // 48 KB, 12 block RAMs (fw_a.hex ... fw_l.hex)
+localparam FW_WORDS = 13312;    // 52 KB, 13 block RAMs (fw_a.hex ... fw_m.hex; 0.20: the 13th for the Pi's link)
 host_soc #(
 	.FW_HEX   (FW_HEX),
 	.RAM_WORDS(FW_WORDS),
@@ -214,7 +216,9 @@ host_soc #(
 	.cdda_ready   (cdda_ready),
 	.cdd_stat     (cdd_stat),
 	.cdd_dm       (cdd_dm),
-	.cdd_rec      (cdd_rec)
+	.cdd_rec      (cdd_rec),
+	.pi_rx        (pi_rx),
+	.pi_tx        (pi_tx)
 );
 
 next_keyb keyb (.clk(clk_sys), .row_n(keyb_row_n), .col_n(keyb_col_n), .matrix(keyb_matrix));

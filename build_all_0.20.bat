@@ -4,7 +4,7 @@ rem NEXTMegaCD (KS3): builds the core in a fresh Vivado, then copies the
 rem bitstream to any Next SD card it finds (TBBLUE.FW or \machines), into
 rem \machines\megacd (made if missing, with its core.cfg and core.nxi), and
 rem makes \megacd for the BIOS and the discs.
-rem This file is named for the version (build_all_0.19.bat now) and is renamed
+rem This file is named for the version (build_all_0.20.bat now) and is renamed
 rem with every one.
 rem It also makes a release named after the version in fw\main.c:
 rem release\NEXTMegaCD_0.15\ (the files as they go on the SD card) and
@@ -51,6 +51,7 @@ if exist "build\nextmegacd.bit" (
 	copy /y "build\nextmegacd.bit" "..\release\!REL!\machines\megacd\core3.bit" >nul
 	copy /y "..\sdcard\machines\megacd\core.cfg" "..\release\!REL!\machines\megacd\" >nul
 	copy /y "..\sdcard\machines\megacd\core.nxi" "..\release\!REL!\machines\megacd\" >nul
+	copy /y "..\sdcard\machines\megacd\mcdpi.gz" "..\release\!REL!\machines\megacd\" >nul
 	copy /y "..\sdcard\megacd\readme.txt" "..\release\!REL!\megacd\" >nul
 	copy /y "..\README.md" "..\release\!REL!\" >nul
 	if exist "..\release\!REL!.zip" del "..\release\!REL!.zip"
@@ -73,6 +74,7 @@ for %%L in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
 		copy /y "build\nextmegacd.bit" "%%L:\machines\megacd\core3.bit" >nul && echo   machines\megacd\core3.bit
 		copy /y "..\sdcard\machines\megacd\core.cfg" "%%L:\machines\megacd\" >nul
 		if not exist "%%L:\machines\megacd\core.nxi" copy /y "..\sdcard\machines\megacd\core.nxi" "%%L:\machines\megacd\" >nul
+		copy /y "..\sdcard\machines\megacd\mcdpi.gz" "%%L:\machines\megacd\" >nul
 		if not exist "%%L:\megacd\" mkdir "%%L:\megacd"
 		if not exist "%%L:\megacd\readme.txt" copy /y "..\sdcard\megacd\readme.txt" "%%L:\megacd\" >nul
 	)

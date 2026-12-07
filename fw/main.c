@@ -12,7 +12,7 @@
 #include "fatfs/ff.h"
 #include "mcd.h"
 
-#define VERSION "NEXTMegaCD 0.19"
+#define VERSION "NEXTMegaCD 0.20"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -532,7 +532,7 @@ static void win_load(const char *key, int mode)
 		const char *ext = strrchr(fi.fname, '.');
 		// (a BIOS is 128 KB: the bigger .bin files are disc tracks)
 		int match = !ext ? 0 : pick_bios ? (!strcasecmp(ext, ".bin") || !strcasecmp(ext, ".rom")) && fi.fsize <= 0x40000
-		                               : !strcasecmp(ext, ".cue") || !strcasecmp(ext, ".md") || !strcasecmp(ext, ".gen");
+		                               : !strcasecmp(ext, ".cue") || !strcasecmp(ext, ".chd") || !strcasecmp(ext, ".md") || !strcasecmp(ext, ".gen");
 		if (!dir && !match) continue;
 		win_add(dir ? 1 : 2, fi.fname);
 	}
@@ -681,7 +681,7 @@ static void draw_menu(void)
 		osd_style(1, ST_DIM);
 		osd_rule(1);
 		if (!file_count) osd_item(3, 0, pick_bios ? "No BIOS files here" : "No games here", 0, 0, 0);
-		draw_footer(pick_bios ? ".bin .rom Mega CD BIOS files" : ".cue discs, .md .gen cartridges", 0);
+		draw_footer(pick_bios ? ".bin .rom Mega CD BIOS files" : ".cue .chd discs, .md .gen carts", 0);
 	}
 	osd_update();
 }

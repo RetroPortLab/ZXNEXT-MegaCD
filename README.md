@@ -9,9 +9,9 @@ Port Lab).
 
 ![NEXTMegaCD](assets/core_megacd.png)
 
-> **New in 0.19:** the cores screen shows a photo of a real Mega Drive with its Mega CD instead of a drawing.
+> **New in 0.20:** `.chd` discs, decoded by the Next's Raspberry Pi accelerator. The `.chd` stays on the Next's SD card; see [CHD discs](#chd-discs).
 
-> **Status: 0.19, the first builds.** Everything is written, but it has not
+> **Status: 0.20, the first builds.** Everything is written, but it has not
 > been built or run on a Next yet. The big question is whether the whole
 > Mega CD fits the KS3's FPGA (an XC7A35T, which SNESNext already fills to
 > 97 %): two 68000s, the Mega Drive's VDP and sound, and the Mega CD's gate
@@ -40,7 +40,9 @@ Port Lab).
 - Mega Drive cartridges too: `.md` and `.gen` files up to 3 MB (no mappers,
   no cartridge save RAM, no SVP), chosen from the same list as the discs.
 - Discs as `.cue` + `.bin`: one `.bin` for the whole disc, or one per track.
-  Data tracks of 2048 or 2352 bytes a sector. (No `.chd` yet.)
+  Data tracks of 2048 or 2352 bytes a sector.
+- Discs as `.chd` (0.20), with the Next's Raspberry Pi accelerator doing the
+  decoding: see [CHD discs](#chd-discs).
 - The Mega CD BIOS from the SD card (not included), chosen in the menu: any
   `.bin` or `.rom` file (128 KB; a byte-swapped dump is turned round). With
   none chosen, a `cd_bios.rom` next to a disc is used for that disc, else
@@ -67,7 +69,7 @@ Port Lab).
 ## Installing
 
 1. Copy the release's `machines\megacd` folder to `\machines\megacd` on the
-   Next's SD card (`core3.bit`, `core.cfg` and `core.nxi`).
+   Next's SD card (`core3.bit`, `core.cfg`, `core.nxi` and `mcdpi.gz`).
 2. Copy the release's `megacd` folder to the root of the card, as `\megacd`.
    **This folder must exist.** The core keeps its settings and the backup RAM
    there and does not create it.
@@ -80,7 +82,9 @@ Port Lab).
 | --- | --- |
 | `\machines\megacd\core3.bit`, `core.cfg`, `core.nxi` | The core, its name and its picture for the cores screen |
 | `\megacd\boot.rom` | The Mega CD BIOS when none is chosen in the menu (not included) |
+| `\machines\megacd\mcdpi.gz` | The Pi's half of CHD support (0.20), sent to the Pi when needed |
 | `\megacd\<game>\<game>.cue`, `.bin` | A disc |
+| `\megacd\<game>\<game>.chd` | A disc as a CHD (needs the Pi accelerator) |
 | `\megacd\<game>\cd_bios.rom` | A BIOS for that game only (optional) |
 | `\megacd\nextmegacd.cfg` | Settings, written by the core |
 | `\megacd\backup.brm` | The backup RAM, written by the core |
@@ -90,7 +94,7 @@ Port Lab).
 1. Start **Mega CD** from the Select Core screen. The console starts with the
    last disc (or the BIOS's own screen if there is none) and the menu opens if
    no disc is in.
-2. Choose **Disc**, move to a `.cue` and press Enter or fire. The console
+2. Choose **Disc**, move to a `.cue` or `.chd` and press Enter or fire. The console
    starts with it.
 3. To get back to the menu at any time, press the Next's **Drive** button,
    **Extend + Enter**, **F12** on a PS/2 keyboard, or **Start + Z** on a
@@ -134,6 +138,35 @@ A Mega Drive pad works as itself. Keyboard (cursor keys move):
 The Next's **NMI** button resets the console; holding its **Reset** button for
 two seconds goes back to NextZXOS.
 
+## CHD discs
+
+A `.chd` is a compressed disc image (MAME's format, made with `chdman
+createcd`). Its hunks are packed with LZMA, Deflate and FLAC, far too much
+for the core's own little CPU and its 52 KB of RAM, so 0.20 hands the
+decoding to the Next's Raspberry Pi Zero accelerator, the way the Next's
+own tools use it:
+
+- The `.chd` stays on the Next's SD card, with your other discs. Nothing has
+  to be put on the Pi's card.
+- The first time a `.chd` is chosen after the Next is switched on, the core
+  types into the Pi's serial console (NextPi's `SUP>` prompt), copies
+  `\machines\megacd\mcdpi.gz` across to the Pi's `/tmp` (about 12 seconds
+  at the console's 115,200 baud) and starts it. After that the core and the
+  Pi talk at 3 Mbit/s. The Pi keeps `mcdpi` until it is switched off, so
+  later discs start at once.
+- `mcdpi` (source in `pi/`, built on libchdr) asks the core for the parts of
+  the file it needs, decodes them, and sends back each sector whole. The FPGA
+  hands sectors straight to the CD controller, so they never pass through
+  the core CPU's RAM.
+- While a `.chd` is in, the core pings the Pi every 20 seconds. A minute
+  after the last ping (another core started, say) `mcdpi` gives the Pi's
+  console back.
+
+It needs a Next with the Pi accelerator, running NextPi. If the Pi doesn't
+answer, the menu says so and `.cue` / `.bin` discs still work as before.
+Not yet tried on a real Next: the link was tested in simulation and against
+a stand-in console, not against NextPi itself.
+
 ## Fitting the FPGA
 
 The KS3's XC7A35T has 20,800 LUTs and 50 block RAMs. The first complete
@@ -160,13 +193,15 @@ MiSTer keeps in block RAM, are in the KS3's SRAM here.
 
 ## Building from source
 
-Double-click `build_all_0.19.bat` (Vivado 2020.2 or newer, the free edition).
+Double-click `build_all_0.20.bat` (Vivado 2020.2 or newer, the free edition).
 It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 (a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
-`release\NEXTMegaCD_0.19.zip`.
+`release\NEXTMegaCD_0.20.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
-need clang and ld.lld: `make -C fw`.
+need clang and ld.lld: `make -C fw`. The Pi's program (`pi/`) comes
+ready-built as `sdcard\machines\megacd\mcdpi.gz`; to rebuild it you need
+zig (`pip install ziglang`): `make -C pi`.
 
 ## How it works
 
@@ -182,6 +217,9 @@ need clang and ld.lld: `make -C fw`.
 - `fw/` is the control CPU's firmware. `fw/mcd.c` plays the CD drive the way
   MiSTer's ARM side does (Main_MiSTer's `megacdd.cpp`): it answers the drive
   commands, reads sectors from the `.bin` files and feeds the CD controller.
+  `fw/pi.c` and `pi/mcdpi.c` are the two ends of the Pi link for `.chd`
+  discs (0.20); the FPGA side is in `next/host_soc.v` (registers 0x33 and
+  0x34).
 
 ## Licence
 

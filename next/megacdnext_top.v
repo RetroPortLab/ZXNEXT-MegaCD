@@ -72,6 +72,11 @@ module megacdnext_top
 	output        audioext_r_o,
 	output        audioint_o,
 
+	// the Pi accelerator's serial line (0.20, CHD discs): its GPIO 14 (TXD)
+	// and 15 (RXD), accel_io[14] and [15] in the Next's own pin list
+	input         pi_rx_i,
+	output        pi_tx_o,
+
 	// unused board signals held in a safe state
 	output        esp_tx_o,
 	output        esp_cts_n_o,
@@ -163,6 +168,8 @@ megacdnext_core core
 	.joy_sel     (joysel_o),
 	.buttons_n   ({btn_reset_n_i, btn_multiface_n_i, btn_divmmc_n_i}),
 	.uart_tx     (joyp7_o),
+	.pi_rx       (pi_rx_i),
+	.pi_tx       (pi_tx_o),
 	.vid_r       (vid_r),
 	.vid_g       (vid_g),
 	.vid_b       (vid_b),

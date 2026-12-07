@@ -81,7 +81,7 @@ read_verilog -sv [glob $root/next/hdmi/*.sv]
 # where synthesis runs)
 foreach f {microrom.mem nanorom.mem} { file copy -force $rtl/FX68K/$f $out/ }
 
-# the firmware: 12 block RAMs of 1K words, fw_a.hex ... (the newer of a
+# the firmware: 13 block RAMs of 1K words (0.20; was 12), fw_a.hex ... (the newer of a
 # local fw/build and the committed fw/hex copy)
 set fwdir $root/fw/hex
 if {[file exists $root/fw/build/fw_a.hex] && [file mtime $root/fw/build/fw_a.hex] > [file mtime $fwdir/fw_a.hex]} {

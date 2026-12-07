@@ -171,7 +171,12 @@ module host_soc #(
 	input             cdda_ready,
 	output reg [39:0] cdd_stat = 40'h0F_0000_000B,
 	output reg        cdd_dm = 0,
-	output reg        cdd_rec = 0
+	output reg        cdd_rec = 0,
+
+	// NEXTMegaCD 0.20: the Pi accelerator's serial line (its GPIO 14 and 15),
+	// for CHD discs (fw/pi.c; the Pi's side is pi/mcdpi.c)
+	input             pi_rx,
+	output reg        pi_tx = 1
 );
 
 // ---------------------------------------------------------------- CPU
@@ -347,6 +352,57 @@ reg [31:0] mem_rdata_io = 0;
 
 integer ch;
 
+// ---------------------------------------------------------------- the Pi's serial line (0.20)
+//   0x33 W  send a byte [7:0] (the write waits while the last one goes out)
+//        R  [8] a byte came, [7:0] it (reading takes it)
+//   0x34 W  [15:0] a bit's time in clocks less one, [16] sectors go to the CD
+//           controller (0: they are thrown away), [17] raw: every byte goes
+//           to the FIFO (the Pi's console), [18] restart the framer, empty
+//           the FIFO
+//        R  [7:0] sectors finished (sent or thrown away), [8] one is coming
+//           in, [9] a byte is going out
+// The framer: the Pi's packets are a type, a length (2 bytes, low first)
+// and the payload, all into a 64-byte FIFO for the firmware, except types
+// D1 (a data sector) and A1 (CD audio): 2352 bytes with no length, which go
+// to the CD controller as words, first byte low, as the firmware's own
+// writes to 0x30 do.  So a sector never passes through the firmware's RAM.
+reg [15:0] pi_div = 16'd466;     // 115200 baud
+reg        pi_gate = 0, pi_raw = 1;
+reg  [2:0] prx_s = 3'b111;
+reg [15:0] prx_c = 0;
+reg  [3:0] prx_n = 0;            // 0 waiting, 1 start bit, 2-9 data bits, 10 stop bit
+reg  [7:0] prx_sr = 0;
+reg        prx_stb = 0;
+always @(posedge clk) begin
+	prx_s   <= {prx_s[1:0], pi_rx};
+	prx_stb <= 0;
+	if (prx_n == 4'd0) begin
+		if (prx_s[2:1] == 2'b10) begin prx_n <= 4'd1; prx_c <= {1'b0, pi_div[15:1]}; end
+	end
+	else if (prx_c != 16'd0) prx_c <= prx_c - 16'd1;
+	else begin
+		prx_c <= pi_div;
+		if (prx_n == 4'd1 && prx_s[2]) prx_n <= 4'd0;                         // a glitch
+		else if (prx_n == 4'd10) begin prx_n <= 4'd0; prx_stb <= prx_s[2]; end  // (no stop bit: dropped)
+		else begin
+			if (prx_n != 4'd1) prx_sr <= {prx_s[2], prx_sr[7:1]};
+			prx_n <= prx_n + 4'd1;
+		end
+	end
+end
+reg  [7:0] pfifo [0:63];
+reg  [5:0] pf_w = 0, pf_r = 0;
+reg  [2:0] pfr = 0;              // 0 type, 1 length low, 2 length high, 3 payload, 4 sector
+reg [15:0] pf_n = 0;
+reg  [7:0] pf_lo = 0;
+reg        pf_half = 0, pf_audio = 0;
+reg  [7:0] pf_secs = 0;
+reg  [9:0] ptx_sr = 10'h3FF;
+reg  [3:0] ptx_n = 0;
+reg [15:0] ptx_c = 0;
+wire       ptx_busy = (ptx_n != 4'd0);
+wire       prx_sec  = (prx_sr == 8'hD1) | (prx_sr == 8'hA1);
+
 // ---------------------------------------------------------------- Mega CD drive link
 reg  [3:0] cdc_n = 0;            // the CD controller's strobe: clocks left
 reg  [3:0] rec_n = 0;            // the status strobe
@@ -380,6 +436,41 @@ always @(posedge clk) begin
 	io_strobe <= 0;
 	// (Mega CD: the strobes last 8 clocks, as MegaCD.sv stretches them)
 	if (cdc_n != 0) cdc_n <= cdc_n - 4'd1; else cdc_wr <= 0;
+
+	// the Pi's line: out
+	if (ptx_busy) begin
+		if (ptx_c == pi_div) begin
+			ptx_c  <= 16'd0;
+			pi_tx  <= ptx_sr[0];
+			ptx_sr <= {1'b1, ptx_sr[9:1]};
+			ptx_n  <= ptx_n - 4'd1;
+		end
+		else ptx_c <= ptx_c + 16'd1;
+	end
+	// in: the framer
+	if (prx_stb) begin
+		if (pi_raw || (pfr != 3'd4 && !(pfr == 3'd0 && prx_sec))) begin
+			pfifo[pf_w] <= prx_sr;
+			if (pf_w + 6'd1 != pf_r) pf_w <= pf_w + 6'd1;    // (full: lost)
+		end
+		if (!pi_raw) case (pfr)
+			3'd0: if (prx_sec) begin pfr <= 3'd4; pf_audio <= ~prx_sr[6]; pf_n <= 16'd2351; pf_half <= 0; end
+			      else pfr <= 3'd1;
+			3'd1: begin pf_n[7:0] <= prx_sr; pfr <= 3'd2; end
+			3'd2: begin pf_n[15:8] <= prx_sr; pfr <= ({prx_sr, pf_n[7:0]} == 16'd0) ? 3'd0 : 3'd3; end
+			3'd3: begin pf_n <= pf_n - 16'd1; if (pf_n == 16'd1) pfr <= 3'd0; end
+			default: begin
+				pf_half <= ~pf_half;
+				if (!pf_half) pf_lo <= prx_sr;
+				else if (pi_gate) begin
+					cdc_d <= {prx_sr, pf_lo}; cdc_kind <= pf_audio ? 2'd2 : 2'd1;
+					cdc_wr <= 1; cdc_n <= 4'd8;
+				end
+				pf_n <= pf_n - 16'd1;
+				if (pf_n == 16'd0) begin pfr <= 3'd0; pf_secs <= pf_secs + 8'd1; end
+			end
+		endcase
+	end
 	if (rec_n != 0) rec_n <= rec_n - 4'd1; else cdd_rec <= 0;
 	cmd_old <= {cmd_old[0], cdd_send};
 	rst_old <= mcd_rst_n;
@@ -487,7 +578,8 @@ always @(posedge clk) begin
 	endcase
 
 	if (mem_valid & sel_io & ~io_ack & ~mem_ready & (hst == 0) & ~(~|mem_wstrb & (reg_a == 6'h18) & ~bout_v) &
-	    ~(|mem_wstrb & (reg_a == 6'h30) & (cdc_wr | cdc_n != 0))) begin
+	    ~(|mem_wstrb & (reg_a == 6'h30) & (cdc_wr | cdc_n != 0 | pfr == 3'd4)) &
+	    ~(|mem_wstrb & (reg_a == 6'h33) & ptx_busy)) begin
 		if (|mem_wstrb) begin
 			case (reg_a)
 				6'h00: {io_osd, io_fpga, io_uio} <= mem_wdata[2:0];
@@ -531,6 +623,11 @@ always @(posedge clk) begin
 				6'h30: begin cdc_d <= mem_wdata[15:0]; cdc_kind <= mem_wdata[17:16]; cdc_wr <= 1; cdc_n <= 4'd8; end
 				6'h31: begin stat_hi <= mem_wdata[7:0]; cdd_dm <= mem_wdata[8]; end
 				6'h32: begin cdd_stat <= {stat_hi, mem_wdata}; cdd_rec <= 1; rec_n <= 4'd8; end
+				6'h33: begin ptx_sr <= {1'b1, mem_wdata[7:0], 1'b0}; ptx_n <= 4'd10; ptx_c <= 16'd0; end
+				6'h34: begin
+				           pi_div <= mem_wdata[15:0]; pi_gate <= mem_wdata[16]; pi_raw <= mem_wdata[17];
+				           if (mem_wdata[18]) begin pfr <= 3'd0; pf_r <= pf_w; end
+				       end
 				6'h27: begin brm_wd <= mem_wdata[7:0]; brm_we <= 1; end
 				6'h13: ak_cs <= mem_wdata[3:0];
 				6'h14: begin ak_din <= mem_wdata[15:0]; ak_wr <= 1; end
@@ -581,6 +678,11 @@ always @(posedge clk) begin
 				6'h28: begin mem_rdata_io <= {31'd0, brm_dirty}; brm_dirty_clr <= 1; end
 				6'h31: begin mem_rdata_io <= {cmd_new, rst_ev, cdda_ready, 21'd0, cmd_buf[39:32]}; cmd_new <= cmd_in; rst_ev <= rst_in; end
 				6'h32: mem_rdata_io <= cmd_buf[31:0];
+				6'h33: begin
+				           mem_rdata_io <= {23'd0, pf_r != pf_w, pfifo[pf_r]};
+				           if (pf_r != pf_w) pf_r <= pf_r + 6'd1;
+				       end
+				6'h34: mem_rdata_io <= {22'd0, ptx_busy, pfr == 3'd4, pf_secs};
 				default: mem_rdata_io <= 32'd0;
 			endcase
 			io_ack <= 1;

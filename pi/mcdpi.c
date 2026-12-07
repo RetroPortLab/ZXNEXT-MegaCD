@@ -1,0 +1,446 @@
+// mcdpi: the Raspberry Pi side of NEXTMegaCD's CHD discs.
+//
+// The Mega CD core's control CPU (fw/pi.c) starts this program on the
+// Next's Pi accelerator (NextPi) from the Pi's serial console, then the two
+// talk over that serial line (the Pi's GPIO 14/15, wired to the FPGA) at
+// 3 Mbit/s.  The .chd stays on the Next's SD card: this program asks the
+// core for the bytes of the file it needs (libchdr reads it through
+// link_fread), decodes the hunks (LZMA, zlib, FLAC) and sends the core whole
+// 2352-byte sectors, which the FPGA feeds straight to the CD controller.
+//
+// Core -> Pi:  5A cmd len(2) payload sum(2)   (sum: 16-bit sum of cmd..payload)
+//   'P'  ping                          -> 'p' [protocol]
+//   'O'  open: u32 file size           -> 'T' toc, or 'E' [code]
+//   'S'  sector: u32 lba               -> one sector packet (D1/A1), always
+//   'F'  file data: u32 offset, bytes  (answers 'R')
+//   'Q'  quit (the console comes back)
+// Pi -> core:  type len(2) payload, except sector packets: D1 (data) or A1
+//   (CD audio) and 2352 bytes, no length.
+//   'R'  read: u32 offset, u32 length
+//   'T'  u8 tracks, then per track: u8 type (1 data), u32 start, u32 end
+//        (LBA without the 150 of lead-in; end = the next track's index 0)
+//
+// GPL-3.0 (libchdr: BSD-3-Clause)
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <libchdr/chd.h>
+#include <libchdr/cdrom.h>
+
+#define PROTO     1
+#define IDLE_EXIT 60          // seconds with no word from the core: give the console back
+#define NSLOT     4           // decoded hunks kept
+
+static struct termios tio_saved;
+static int tio_ok;
+
+static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;     // everything below
+static pthread_mutex_t txm = PTHREAD_MUTEX_INITIALIZER;    // the serial line out
+static pthread_cond_t  cv = PTHREAD_COND_INITIALIZER;
+static volatile time_t last_rx;
+
+// ------------------------------------------------------------ serial out
+static void tx_all(const uint8_t *b, size_t n)
+{
+	while (n) {
+		ssize_t w = write(1, b, n);
+		if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; _exit(1); }
+		b += w; n -= (size_t)w;
+	}
+}
+
+static void send_pkt(uint8_t type, const void *p, uint16_t n)
+{
+	uint8_t b[3 + 1024];
+	b[0] = type; b[1] = n & 255; b[2] = n >> 8;
+	memcpy(b + 3, p, n);
+	pthread_mutex_lock(&txm);
+	tx_all(b, 3 + n);
+	pthread_mutex_unlock(&txm);
+}
+
+static void put32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static uint32_t get32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+// ------------------------------------------------------------ the file, through the core
+static uint64_t f_size, f_pos;
+static uint8_t *rd_buf;
+static uint32_t rd_off, rd_len, rd_got;
+static int rd_on;
+
+static void send_read(uint32_t off, uint32_t len)
+{
+	uint8_t p[8];
+	put32(p, off); put32(p + 4, len);
+	send_pkt('R', p, 8);
+}
+
+static size_t link_fread(void *ptr, size_t size, size_t nmemb, core_file *f)
+{
+	(void)f;
+	uint64_t len = (uint64_t)size * nmemb;
+	if (!size || f_pos >= f_size) return 0;
+	if (f_pos + len > f_size) len = f_size - f_pos;
+	pthread_mutex_lock(&mx);
+	rd_buf = ptr; rd_off = (uint32_t)f_pos; rd_len = (uint32_t)len; rd_got = 0; rd_on = 1;
+	pthread_mutex_unlock(&mx);
+	send_read(rd_off, rd_len);
+	int tries = 0;
+	pthread_mutex_lock(&mx);
+	while (rd_got < rd_len) {
+		uint32_t before = rd_got;
+		struct timespec t;
+		clock_gettime(CLOCK_REALTIME, &t);
+		t.tv_sec += 1;
+		int r = 0;
+		while (rd_got == before && r != ETIMEDOUT) r = pthread_cond_timedwait(&cv, &mx, &t);
+		if (rd_got != before) { tries = 0; continue; }
+		if (++tries > 8) break;
+		uint32_t o = rd_off + rd_got, l = rd_len - rd_got;
+		pthread_mutex_unlock(&mx);
+		send_read(o, l);                       // lost on the way: again from where it stopped
+		pthread_mutex_lock(&mx);
+	}
+	uint32_t got = rd_got;
+	rd_on = 0;
+	pthread_mutex_unlock(&mx);
+	f_pos += got;
+	return got / size;
+}
+
+static int link_fseek(core_file *f, int64_t off, int whence)
+{
+	(void)f;
+	if (whence == SEEK_SET) f_pos = (uint64_t)off;
+	else if (whence == SEEK_CUR) f_pos += (uint64_t)off;
+	else f_pos = f_size + (uint64_t)off;
+	return 0;
+}
+static uint64_t link_fsize(core_file *f) { (void)f; return f_size; }
+static int link_fclose(core_file *f) { (void)f; return 0; }
+static core_file link_file = { 0, link_fsize, link_fread, link_fclose, link_fseek };
+
+// ------------------------------------------------------------ the disc
+typedef struct {
+	int32_t start, end;        // LBA of index 1, of the next track's index 0
+	int32_t frames;            // frames stored from index 1 on
+	uint32_t chd1;             // the CHD frame of index 1
+	uint8_t type;              // 0 audio, 1 data 2048, 2 data raw (2352)
+} trk_t;
+
+static chd_file *chd;
+static trk_t trk[CD_MAX_TRACKS];
+static int ntrk;
+static uint32_t hunkbytes, fph, totalhunks;
+
+static struct { int32_t hunk; uint32_t age; uint8_t *buf; } slot[NSLOT];
+static uint32_t age_now;
+static int32_t want = -1, pref = -1;   // the hunk a sector waits for, the one to read ahead
+static int dec_busy, dec_hunk = -1, gen;
+
+static int find_slot(int32_t h) { for (int i = 0; i < NSLOT; i++) if (slot[i].hunk == h) return i; return -1; }
+
+// the decoder: the hunk asked for, else the next one ahead
+static void *decoder(void *arg)
+{
+	(void)arg;
+	pthread_mutex_lock(&mx);
+	for (;;) {
+		int32_t h = -1;
+		while (!chd || (h = (want >= 0 && find_slot(want) < 0) ? want : (pref >= 0 && find_slot(pref) < 0) ? pref : -1) < 0)
+			pthread_cond_wait(&cv, &mx);
+		if ((uint32_t)h >= totalhunks) { if (want == h) want = -1; if (pref == h) pref = -1; pthread_cond_broadcast(&cv); continue; }
+		// the oldest slot (never one being read: sectors are copied out under the lock)
+		int s = 0;
+		for (int i = 1; i < NSLOT; i++) if (slot[i].age < slot[s].age) s = i;
+		slot[s].hunk = -1;
+		dec_busy = 1; dec_hunk = h;
+		int g = gen;
+		chd_file *c = chd;
+		pthread_mutex_unlock(&mx);
+		chd_error e = chd_read(c, (uint32_t)h, slot[s].buf);
+		pthread_mutex_lock(&mx);
+		dec_busy = 0; dec_hunk = -1;
+		if (g == gen) {
+			if (e != CHDERR_NONE) memset(slot[s].buf, 0, hunkbytes);
+			slot[s].hunk = h;
+			slot[s].age = ++age_now;
+		}
+		if (want == h) want = -1;
+		if (pref == h) pref = -1;
+		pthread_cond_broadcast(&cv);
+	}
+	return 0;
+}
+
+static uint8_t bcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
+
+// one sector, always sent (zeros if it can't be read)
+static void serve_sector(int32_t lba)
+{
+	static uint8_t out[1 + 2352];
+	uint8_t *o = out + 1;
+	int t = 0;
+	pthread_mutex_lock(&mx);
+	while (t < ntrk - 1 && lba >= trk[t].end) t++;
+	int audio = !ntrk || trk[t].type == 0;
+	memset(o, 0, 2352);
+	if (chd && ntrk && lba >= trk[t].start && lba - trk[t].start < trk[t].frames) {
+		uint32_t fr = trk[t].chd1 + (uint32_t)(lba - trk[t].start);
+		int32_t h = (int32_t)(fr / fph);
+		int s;
+		while ((s = find_slot(h)) < 0 && chd) { want = h; pthread_cond_broadcast(&cv); pthread_cond_wait(&cv, &mx); }
+		if (s >= 0) {
+			const uint8_t *src = slot[s].buf + (fr % fph) * CD_FRAME_SIZE;
+			slot[s].age = ++age_now;
+			if (audio) for (int i = 0; i < 2352; i += 2) { o[i] = src[i + 1]; o[i + 1] = src[i]; }   // CHD keeps CD audio big-endian
+			else if (trk[t].type == 2) memcpy(o, src, 2352);
+			else memcpy(o + 16, src, 2048);
+			if (find_slot(h + 1) < 0) { pref = h + 1; pthread_cond_broadcast(&cv); }
+		}
+	}
+	pthread_mutex_unlock(&mx);
+	if (!audio && (!ntrk || trk[t].type != 2 || !o[1])) {
+		// sync and header, as the core's .bin path makes them
+		int l = lba + 150;
+		memset(o, 0xFF, 12); o[0] = o[11] = 0;
+		o[12] = bcd(l / 75 / 60); o[13] = bcd(l / 75 % 60); o[14] = bcd(l % 75); o[15] = 1;
+	}
+	out[0] = audio ? 0xA1 : 0xD1;
+	pthread_mutex_lock(&txm);
+	tx_all(out, sizeof(out));
+	pthread_mutex_unlock(&txm);
+}
+
+static void close_disc(void)
+{
+	// (caller holds mx) stop the decoder's work and wait for it
+	gen++;
+	chd_file *c = chd;
+	chd = 0;
+	want = pref = -1;
+	while (dec_busy) pthread_cond_wait(&cv, &mx);
+	for (int i = 0; i < NSLOT; i++) slot[i].hunk = -1;
+	ntrk = 0;
+	if (c) { pthread_mutex_unlock(&mx); chd_close(c); pthread_mutex_lock(&mx); }
+}
+
+static int open_disc(uint32_t size)
+{
+	pthread_mutex_lock(&mx);
+	close_disc();
+	pthread_mutex_unlock(&mx);
+	f_size = size; f_pos = 0;
+	chd_file *c = 0;
+	chd_error e = chd_open_core_file(&link_file, CHD_OPEN_READ, 0, &c);
+	if (e != CHDERR_NONE) return 10 + e;
+	const chd_header *h = chd_get_header(c);
+	if (h->unitbytes != CD_FRAME_SIZE || h->hunkbytes % CD_FRAME_SIZE) { chd_close(c); return 2; }
+	int n = 0;
+	int32_t disc = 0;
+	uint32_t pos = 0;
+	for (; n < CD_MAX_TRACKS; n++) {
+		char meta[256], type[32], sub[32], pgtype[32] = "", pgsub[32] = "";
+		int tn = 0, frames = 0, pregap = 0, postgap = 0;
+		uint32_t got = 0;
+		memset(meta, 0, sizeof(meta));
+		if (chd_get_metadata(c, CDROM_TRACK_METADATA2_TAG, n, meta, sizeof(meta) - 1, &got, 0, 0) == CHDERR_NONE)
+			sscanf(meta, CDROM_TRACK_METADATA2_FORMAT, &tn, type, sub, &frames, &pregap, pgtype, pgsub, &postgap);
+		else if (chd_get_metadata(c, CDROM_TRACK_METADATA_TAG, n, meta, sizeof(meta) - 1, &got, 0, 0) == CHDERR_NONE)
+			sscanf(meta, CDROM_TRACK_METADATA_FORMAT, &tn, type, sub, &frames);
+		else break;
+		trk_t *t = &trk[n];
+		t->type = !strcmp(type, "AUDIO") ? 0 : !strcmp(type, "MODE1") ? 1 : 2;
+		int stored = pgtype[0] == 'V';        // the pregap is in the file
+		if (n) trk[n - 1].end = disc;
+		t->start = disc + pregap;
+		t->chd1 = pos + (stored ? pregap : 0);
+		t->frames = frames - (stored ? pregap : 0);
+		t->end = t->start + t->frames;
+		disc = t->end + postgap;
+		pos += (frames + CD_TRACK_PADDING - 1) / CD_TRACK_PADDING * CD_TRACK_PADDING;
+	}
+	if (!n) { chd_close(c); return 3; }
+	trk[n - 1].end = disc;
+	pthread_mutex_lock(&mx);
+	hunkbytes = h->hunkbytes;
+	fph = h->hunkbytes / CD_FRAME_SIZE;
+	totalhunks = h->totalhunks;
+	for (int i = 0; i < NSLOT; i++) {
+		free(slot[i].buf);
+		slot[i].buf = malloc(hunkbytes);
+		slot[i].hunk = -1;
+		slot[i].age = 0;
+	}
+	ntrk = n;
+	chd = c;
+	pref = 0;                              // the first hunk, ahead of the BIOS
+	pthread_cond_broadcast(&cv);
+	pthread_mutex_unlock(&mx);
+	return 0;
+}
+
+// ------------------------------------------------------------ jobs (open, sectors): one at a time
+static int job_cmd;
+static uint32_t job_arg;
+static int job_on;
+static pthread_cond_t jcv = PTHREAD_COND_INITIALIZER;
+
+static void *server(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		pthread_mutex_lock(&mx);
+		while (!job_on) pthread_cond_wait(&jcv, &mx);
+		int cmd = job_cmd;
+		uint32_t a = job_arg;
+		pthread_mutex_unlock(&mx);
+		if (cmd == 'O') {
+			int e = open_disc(a);
+			if (e) { uint8_t c = (uint8_t)e; send_pkt('E', &c, 1); }
+			else {
+				uint8_t p[1 + CD_MAX_TRACKS * 9];
+				p[0] = (uint8_t)ntrk;
+				for (int i = 0; i < ntrk; i++) {
+					p[1 + i * 9] = trk[i].type ? 1 : 0;
+					put32(p + 2 + i * 9, (uint32_t)trk[i].start);
+					put32(p + 6 + i * 9, (uint32_t)trk[i].end);
+				}
+				send_pkt('T', p, (uint16_t)(1 + ntrk * 9));
+			}
+		}
+		else serve_sector((int32_t)a);
+		pthread_mutex_lock(&mx);
+		job_on = 0;
+		pthread_cond_broadcast(&jcv);
+		pthread_mutex_unlock(&mx);
+	}
+	return 0;
+}
+
+static void job(int cmd, uint32_t a)
+{
+	pthread_mutex_lock(&mx);
+	while (job_on) pthread_cond_wait(&jcv, &mx);    // (the core sends one at a time)
+	job_cmd = cmd; job_arg = a; job_on = 1;
+	pthread_cond_broadcast(&jcv);
+	pthread_mutex_unlock(&mx);
+}
+
+// ------------------------------------------------------------ the console
+static void restore(void)
+{
+	if (tio_ok) { tcdrain(1); tcsetattr(0, TCSANOW, &tio_saved); }
+}
+static void on_sig(int s) { (void)s; restore(); _exit(0); }
+
+static void *watchdog(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		sleep(5);
+		if (time(0) - last_rx > IDLE_EXIT) { restore(); _exit(0); }
+	}
+	return 0;
+}
+
+int main(void)
+{
+	// (anything on stderr would go down the serial line)
+	int nul = open("/dev/null", O_WRONLY);
+	if (nul >= 0) dup2(nul, 2);
+	signal(SIGPIPE, SIG_IGN);
+	signal(SIGTERM, on_sig); signal(SIGHUP, on_sig); signal(SIGINT, on_sig);
+
+	struct termios t;
+	if (tcgetattr(0, &tio_saved) == 0) tio_ok = 1;
+	t = tio_saved;
+	cfmakeraw(&t);
+	t.c_cflag |= CLOCAL | CREAD;
+	t.c_cflag &= ~CRTSCTS;
+	t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
+	tcsetattr(0, TCSANOW, &t);
+
+	// the speed: 3 Mbit/s if the Pi's UART clock allows it, else 2
+	int code = 3;
+	struct termios f = t;
+	cfsetispeed(&f, B3000000); cfsetospeed(&f, B3000000);
+	{
+		char hello[32];
+		int n = snprintf(hello, sizeof(hello), "\r\nMCDPI%d %d\r\n", PROTO, code);
+		tx_all((const uint8_t *)hello, (size_t)n);
+		tcdrain(1);
+		usleep(3000);
+	}
+	if (tcsetattr(0, TCSANOW, &f) != 0) {
+		// (the core tries 2 Mbit/s when 3 doesn't answer)
+		cfsetispeed(&f, B2000000); cfsetospeed(&f, B2000000);
+		tcsetattr(0, TCSANOW, &f);
+	}
+	tcflush(0, TCIFLUSH);
+
+	for (int i = 0; i < NSLOT; i++) slot[i].hunk = -1;
+	last_rx = time(0);
+	pthread_t th;
+	pthread_create(&th, 0, decoder, 0);
+	pthread_create(&th, 0, server, 0);
+	pthread_create(&th, 0, watchdog, 0);
+
+	// packets from the core
+	static uint8_t pk[4 + 1024 + 2];
+	int st = 0, need = 0, have = 0;
+	uint8_t buf[4096];
+	for (;;) {
+		ssize_t n = read(0, buf, sizeof(buf));
+		if (n == 0) break;
+		if (n < 0) { if (errno == EINTR || errno == EAGAIN) continue; break; }
+		last_rx = time(0);
+		for (ssize_t i = 0; i < n; i++) {
+			uint8_t b = buf[i];
+			if (st == 0) { if (b == 0x5A) { st = 1; have = 0; } continue; }
+			pk[have++] = b;
+			if (have == 3) {
+				need = 3 + (pk[1] | pk[2] << 8) + 2;
+				if (need > (int)sizeof(pk)) { st = 0; continue; }
+			}
+			if (have < 3 || have < need) continue;
+			st = 0;
+			uint16_t sum = 0;
+			for (int k = 0; k < need - 2; k++) sum += pk[k];
+			if (sum != (pk[need - 2] | pk[need - 1] << 8)) continue;    // spoilt: the core asks again
+			int len = need - 5;
+			uint8_t *p = pk + 3;
+			switch (pk[0]) {
+			case 'P': { uint8_t v = PROTO; send_pkt('p', &v, 1); break; }
+			case 'O': if (len >= 4) job('O', get32(p)); break;
+			case 'S': if (len >= 4) job('S', get32(p)); break;
+			case 'Q': restore(); return 0;
+			case 'F':
+				if (len >= 4) {
+					uint32_t off = get32(p);
+					pthread_mutex_lock(&mx);
+					if (rd_on && off == rd_off + rd_got && (uint32_t)(len - 4) <= rd_len - rd_got) {
+						memcpy(rd_buf + rd_got, p + 4, (size_t)(len - 4));
+						rd_got += (uint32_t)(len - 4);
+						pthread_cond_broadcast(&cv);
+					}
+					pthread_mutex_unlock(&mx);
+				}
+				break;
+			default: break;
+			}
+		}
+	}
+	restore();
+	return 0;
+}
