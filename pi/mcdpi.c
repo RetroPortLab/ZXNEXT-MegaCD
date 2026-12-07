@@ -37,7 +37,7 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     1
+#define PROTO     2           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
 #define NSLOT     4           // decoded hunks kept
 
@@ -85,6 +85,23 @@ static void send_read(uint32_t off, uint32_t len)
 	send_pkt('R', p, 8);
 }
 
+// 0.25: a piece of the file lost on the way (the Pi's UART overran: it has a
+// small FIFO and Linux is not always quick to empty it) is asked for again at
+// once, not after a timeout; at most every 30 ms, as a piece already on its
+// way can still come after the one lost
+static struct timespec last_again;
+static void again_if_gap(void)
+{
+	// (caller holds mx)
+	if (!rd_on || rd_got >= rd_len) return;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	long ms = (now.tv_sec - last_again.tv_sec) * 1000 + (now.tv_nsec - last_again.tv_nsec) / 1000000;
+	if (ms < 30) return;
+	last_again = now;
+	send_read(rd_off + rd_got, rd_len - rd_got);
+}
+
 static size_t link_fread(void *ptr, size_t size, size_t nmemb, core_file *f)
 {
 	(void)f;
@@ -101,11 +118,12 @@ static size_t link_fread(void *ptr, size_t size, size_t nmemb, core_file *f)
 		uint32_t before = rd_got;
 		struct timespec t;
 		clock_gettime(CLOCK_REALTIME, &t);
-		t.tv_sec += 1;
+		t.tv_nsec += 300000000L;                 // (0.25: 300 ms, was 1 s)
+		if (t.tv_nsec >= 1000000000L) { t.tv_sec++; t.tv_nsec -= 1000000000L; }
 		int r = 0;
 		while (rd_got == before && r != ETIMEDOUT) r = pthread_cond_timedwait(&cv, &mx, &t);
 		if (rd_got != before) { tries = 0; continue; }
-		if (++tries > 8) break;
+		if (++tries > 30) break;
 		uint32_t o = rd_off + rd_got, l = rd_len - rd_got;
 		pthread_mutex_unlock(&mx);
 		send_read(o, l);                       // lost on the way: again from where it stopped
@@ -362,6 +380,13 @@ int main(void)
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGTERM, on_sig); signal(SIGHUP, on_sig); signal(SIGINT, on_sig);
 
+	// 0.25: no kernel messages on this line while it carries packets (an
+	// overrun report would land in the middle of a sector)
+	{
+		int k = open("/proc/sys/kernel/printk", O_WRONLY);
+		if (k >= 0) { if (write(k, "1\n", 2) < 0) {} close(k); }
+	}
+
 	struct termios t;
 	if (tcgetattr(0, &tio_saved) == 0) tio_ok = 1;
 	t = tio_saved;
@@ -417,7 +442,10 @@ int main(void)
 			st = 0;
 			uint16_t sum = 0;
 			for (int k = 0; k < need - 2; k++) sum += pk[k];
-			if (sum != (pk[need - 2] | pk[need - 1] << 8)) continue;    // spoilt: the core asks again
+			if (sum != (pk[need - 2] | pk[need - 1] << 8)) {          // spoilt: the core asks again
+				if (pk[0] == 'F') { pthread_mutex_lock(&mx); again_if_gap(); pthread_mutex_unlock(&mx); }
+				continue;
+			}
 			int len = need - 5;
 			uint8_t *p = pk + 3;
 			switch (pk[0]) {
@@ -434,6 +462,7 @@ int main(void)
 						rd_got += (uint32_t)(len - 4);
 						pthread_cond_broadcast(&cv);
 					}
+					else if (rd_on && off > rd_off + rd_got) again_if_gap();     // one went missing
 					pthread_mutex_unlock(&mx);
 				}
 				break;

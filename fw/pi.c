@@ -10,7 +10,7 @@
 // Starting it: the Pi's serial console (115200 baud, prompt "SUP> "), as
 // .pisend and the NextPi tools do: admin mode, mcdpi copied to /tmp in
 // base64 if it isn't there yet (it stays until the Pi is switched off), then
-// run; it answers "MCDPI1 3" and both sides go to 3 Mbit/s.
+// run; it answers "MCDPI2 3" and both sides go to 3 Mbit/s.
 //
 // GPL-3.0
 #include "lib.h"
@@ -30,8 +30,8 @@
 // (the .chd's header crawled in for two minutes, then "can't read").  So
 // the FPGA's bit time is found by trying these (clocks a bit less one, at
 // 53.81 MHz) with a long packet each way (0.24).
-static const uint8_t div3[] = { 18, 17, 19, 16, 20 };   // 2.83, 2.99, 2.69, 3.17, 2.56 Mbit/s
-static const uint8_t div2[] = { 27, 26, 28, 25 };       // 1.92, 1.99, 1.86, 2.07
+static const uint8_t div3[] = { 18, 17, 19, 16 };       // 2.83, 2.99, 2.69, 3.17 Mbit/s
+static const uint8_t div2[] = { 27, 26, 28 };           // 1.92, 1.99, 1.86
 
 static FIL *pf;
 static uint8_t *pbuf;
@@ -45,7 +45,16 @@ static int32_t s_lba;
 static uint32_t s_t;
 
 // ------------------------------------------------------------ bytes
-static void put(uint8_t c) { PI_DATA = c; }      // (the write waits while one goes out)
+// 0.25: a pause after each byte, found as it goes: the Pi's UART has a small
+// FIFO, and at full speed Linux doesn't always empty it in time, so a long
+// stream of the file's pieces loses bytes there.  Each piece the Pi has to
+// ask for again doubles the pause; 128 KB without one shortens it.
+static uint32_t pace, pace_ok;
+static void put(uint8_t c)
+{
+	PI_DATA = c;                                     // (the write waits while one goes out)
+	for (volatile uint32_t i = 0; i < pace; i++) ;
+}
 static void puts_(const char *s) { while (*s) put((uint8_t)*s++); }
 
 static int getb_t(uint32_t ms)
@@ -78,7 +87,11 @@ static int next_pkt(int *len)
 	int t = v & 0xFF;
 	int n = pi_getb();
 	n |= pi_getb() << 8;
-	if (t == 'R') { rd_off = pi_get32(); rd_len = pi_get32(); return 0; }
+	if (t == 'R') {
+		if (rd_len) { pace = pace ? (pace < 128 ? pace * 2 : 256) : 8; pace_ok = 0; }   // asked again: lost
+		rd_off = pi_get32(); rd_len = pi_get32();
+		return 0;
+	}
 	*len = n;
 	return t;
 }
@@ -95,6 +108,7 @@ static void serve(void)
 	if (f_lseek(pf, rd_off) != FR_OK || f_read(pf, pbuf, n, &n) != FR_OK || !n) { rd_len = 0; return; }
 	pkt('F', (const uint8_t *)&rd_off, 4, pbuf, n);
 	rd_off += n; rd_len -= n; served += n;
+	if ((pace_ok += n) >= 131072) { pace_ok = 0; pace -= pace / 4; }
 }
 
 // a packet of type t (or E); the Pi's reads answered meanwhile
@@ -181,7 +195,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to /tmp/mcdpi1, in base64 (one line at a
+// mcdpi.gz from the core's folder to /tmp/mcdpi2, in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -204,7 +218,7 @@ static int upload(void)
 		ok = wait_for("\n", 1000);
 	}
 	f_close(&f);
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi1 && chmod +x /tmp/mcdpi1; rm -f /tmp/m.gz\r");
+	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi2 && chmod +x /tmp/mcdpi2; rm -f /tmp/m.gz\r");
 	return ok && wait_for("SUP", 5000);
 }
 
@@ -228,15 +242,15 @@ static int start(void)
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
 		// (the command's own echo has HA''VE and NE''ED split)
-		puts_("test -x /tmp/mcdpi1 && echo HA''VE || echo NE''ED\r");
+		puts_("test -x /tmp/mcdpi2 && echo HA''VE || echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
-		puts_("/tmp/mcdpi1\r");
+		puts_("/tmp/mcdpi2\r");
 		ok = 0;
-		if (wait_for("MCDPI1 ", 5000)) {
+		if (wait_for("MCDPI2 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
 			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));
@@ -255,12 +269,14 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 	pi_drop();
 	if (!start()) { *why = seen ? "The Pi didn't start mcdpi" : "No answer from the Pi"; return 0; }
 	served = 0;
+	pace = 0; pace_ok = 0;
 	pkt32('O', (uint32_t)f_size(f));
 	int n = wait_pkt('T', 3000);
 	if (n <= 0) {
 		// (with how much of the file went, and the line's speed: for a report)
-		static char msg[48];
-		snprintf_(msg, sizeof(msg), "Pi can't read .chd (%uK sent, %u)", (unsigned)(served >> 10), (unsigned)div);
+		// (in the caller's sector buffer: free until the next disc)
+		char *msg = (char *)pbuf;
+		snprintf_(msg, 48, "Pi can't read .chd (%uK, %u)", (unsigned)(served >> 10), (unsigned)div);
 		*why = msg;
 		return 0;
 	}
