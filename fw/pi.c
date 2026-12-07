@@ -24,14 +24,21 @@
 #define RAW      (1u << 17)
 #define RESTART  (1u << 18)
 #define DIV_CON  466u          // 115200
-#define DIV_3M   17u
-#define DIV_2M   26u
+// The Pi's "3 Mbit/s" is 3.000 on its PL011 UART but 2.841 on the mini UART
+// (250 MHz / 88), and "2 Mbit/s" 1.953 there: 5 % off is enough to spoil
+// long packets while a ping still gets through, which is what 0.20 did
+// (the .chd's header crawled in for two minutes, then "can't read").  So
+// the FPGA's bit time is found by trying these (clocks a bit less one, at
+// 53.81 MHz) with a long packet each way (0.24).
+static const uint8_t div3[] = { 18, 17, 19, 16, 20 };   // 2.83, 2.99, 2.69, 3.17, 2.56 Mbit/s
+static const uint8_t div2[] = { 27, 26, 28, 25 };       // 1.92, 1.99, 1.86, 2.07
 
 static FIL *pf;
 static uint8_t *pbuf;
 static uint32_t div;
 static uint8_t up;
 static uint32_t rd_off, rd_len;      // the Pi's read still to answer
+static uint32_t served;              // bytes of the file sent (0.24: shown if the open fails)
 static uint32_t last_tx;
 static uint8_t s_sent, s_on;         // sectors asked for; the last one is wanted
 static int32_t s_lba;
@@ -87,14 +94,14 @@ static void serve(void)
 	if (!n) return;
 	if (f_lseek(pf, rd_off) != FR_OK || f_read(pf, pbuf, n, &n) != FR_OK || !n) { rd_len = 0; return; }
 	pkt('F', (const uint8_t *)&rd_off, 4, pbuf, n);
-	rd_off += n; rd_len -= n;
+	rd_off += n; rd_len -= n; served += n;
 }
 
 // a packet of type t (or E); the Pi's reads answered meanwhile
 static int wait_pkt(int t, uint32_t ms)
 {
-	uint32_t t0 = millis();
-	while (millis() - t0 < ms) {
+	uint32_t t0 = millis(), t_all = t0;
+	while (millis() - t0 < ms && millis() - t_all < 30000) {     // (0.24: 30 s at most in all)
 		int n = 0, k = next_pkt(&n);
 		if (k == t) return n;
 		if (k == 'E') return -1;
@@ -112,6 +119,37 @@ static int ping(uint32_t d)
 		pkt('P', 0, 0, 0, 0);
 		if (wait_pkt('p', 30) >= 0) { pi_getb(); return 1; }
 	}
+	return 0;
+}
+
+// the line at bit time d, tested both ways: a ping carrying 256 bytes (the Pi
+// answers only if their sum is right), then a whole sector from the Pi (2353
+// bytes, thrown away: it must arrive whole), then a ping again
+static int link_ok(uint32_t d)
+{
+	if (!ping(d)) return 0;
+	for (int k = 0; k < 2; k++) {
+		for (int i = 0; i < 256; i++) pbuf[i] = (i & 1) ? (uint8_t)(i * 37) : (k ? 0xFF : 0x00);
+		pkt('P', pbuf, 256, 0, 0);
+		if (wait_pkt('p', 40) < 0) return 0;
+		pi_getb();
+		uint8_t s0 = PI_CTRL & 0xFF;
+		pkt32('S', 0);
+		uint32_t t = millis();
+		while ((uint8_t)(PI_CTRL & 0xFF) == s0 && millis() - t < 80) ;
+		if ((uint8_t)(PI_CTRL & 0xFF) == s0) { PI_CTRL = d | RESTART; return 0; }
+		s_sent = PI_CTRL & 0xFF;
+		pkt('P', 0, 0, 0, 0);
+		if (wait_pkt('p', 30) < 0) return 0;
+		pi_getb();
+	}
+	return 1;
+}
+
+// the first bit time of the list that passes
+static int calibrate(const uint8_t *d, int n)
+{
+	for (int i = 0; i < n; i++) if (link_ok(d[i])) return 1;
 	return 0;
 }
 
@@ -174,7 +212,7 @@ static int start(void)
 {
 	if (up && ping(div)) return 1;
 	up = 0;
-	if (ping(DIV_3M) || ping(DIV_2M)) return up = 1;
+	if (calibrate(div3, sizeof(div3)) || calibrate(div2, sizeof(div2))) return up = 1;
 	int was = osd_visible();
 	if (!was) { osd_clear(); osd_show(1); }
 	note(" Waiting for the Pi...");
@@ -201,7 +239,7 @@ static int start(void)
 		if (wait_for("MCDPI1 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
-			ok = ping(c == '2' ? DIV_2M : DIV_3M);
+			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));
 		}
 	}
 	if (!ok) PI_CTRL = DIV_CON;
@@ -216,9 +254,16 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 	rd_len = 0;
 	pi_drop();
 	if (!start()) { *why = seen ? "The Pi didn't start mcdpi" : "No answer from the Pi"; return 0; }
+	served = 0;
 	pkt32('O', (uint32_t)f_size(f));
 	int n = wait_pkt('T', 3000);
-	if (n <= 0) { *why = "The Pi can't read this .chd"; return 0; }
+	if (n <= 0) {
+		// (with how much of the file went, and the line's speed: for a report)
+		static char msg[48];
+		snprintf_(msg, sizeof(msg), "Pi can't read .chd (%uK sent, %u)", (unsigned)(served >> 10), (unsigned)div);
+		*why = msg;
+		return 0;
+	}
 	return n;
 }
 
