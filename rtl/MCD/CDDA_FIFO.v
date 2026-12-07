@@ -13,7 +13,10 @@ module CDDA_FIFO
 );
 
 localparam SECTOR_SIZE = 2352*8/32;
-localparam BUFFER_AMOUNT = 5 * 1024*8/32;
+// NEXTMegaCD 0.28: 8 KB (3.5 sectors), was 5 KB: the same two block RAMs
+// (2048 x 32 fits them as 1280 x 32 did), and CD audio from a .chd, which
+// comes over the Pi's line a sector at a time, has 25 ms to spare, not 8
+localparam BUFFER_AMOUNT = 2048;
 
 reg OLD_WRITE, OLD_READ;
 
