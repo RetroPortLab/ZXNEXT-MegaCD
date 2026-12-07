@@ -188,13 +188,13 @@ reg  [31:0] mem_rdata;
 
 picorv32 #(
 	.COMPRESSED_ISA    (1),          // RV32C: the firmware is ~25 % smaller
-	.ENABLE_COUNTERS   (1),
+	.ENABLE_COUNTERS   (0),          // NEXTMegaCD 0.21: the firmware reads no counter
 	.ENABLE_COUNTERS64 (0),
 	.ENABLE_REGS_16_31 (1),
 	.ENABLE_REGS_DUALPORT(1),
 	.BARREL_SHIFTER    (0),          // NEXTMegaCD 0.11: shifts a bit at a time (room for the VDP)
 	.ENABLE_MUL        (0),
-	.ENABLE_FAST_MUL   (1),          // SNESNext 0.18: the multiplier in DSP blocks (frees ~250 LUTs for MSU-1)
+	.ENABLE_FAST_MUL   (0),          // NEXTMegaCD 0.21: multiplications in software (fw/lib.c), ~300 LUTs saved
 	.ENABLE_DIV        (0),          // NEXTMegaCD: divisions in software (fw/lib.c), 370 LUTs saved
 	.CATCH_MISALIGN    (0),
 	.CATCH_ILLINSN     (0),

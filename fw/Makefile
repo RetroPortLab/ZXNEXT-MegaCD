@@ -3,7 +3,7 @@
 CC      := clang
 LD      := ld.lld
 OBJCOPY := llvm-objcopy
-TARGET  := --target=riscv32-unknown-elf -march=rv32ic_zmmul -mabi=ilp32
+TARGET  := --target=riscv32-unknown-elf -march=rv32ic -mabi=ilp32
 CFLAGS  := $(TARGET) -Oz -ffreestanding -fno-common -fno-strict-aliasing -ffunction-sections -fdata-sections \
            $(EXTRA) -Wall -Wno-unused-function -Wno-initializer-overrides -Wno-empty-body -I. -Ifatfs -Iinclude
 SRCS    := main.c mcd.c pi.c lib.c sd.c osd.c input.c fatfs/ff.c fatfs/ffunicode.c

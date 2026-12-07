@@ -184,3 +184,12 @@ int __divsi3(int n, int d)
 	return (n < 0) != (d < 0) ? -(int)q : (int)q;
 }
 int __modsi3(int n, int d) { return n - __divsi3(n, d) * d; }
+
+// NEXTMegaCD 0.21: no multiplier in the CPU (300 LUTs for the core), so
+// multiplications are done here
+unsigned __mulsi3(unsigned a, unsigned b)
+{
+	unsigned r = 0;
+	while (b) { if (b & 1) r += a; a <<= 1; b >>= 1; }
+	return r;
+}
