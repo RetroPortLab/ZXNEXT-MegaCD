@@ -11,8 +11,9 @@
 #include "input.h"
 #include "fatfs/ff.h"
 #include "mcd.h"
+#include "pi.h"
 
-#define VERSION "NEXTMegaCD 0.29"
+#define VERSION "NEXTMegaCD 0.30"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -627,6 +628,7 @@ static void draw_menu(void)
 		else if (!running) draw_footer("Choose a BIOS (.bin .rom)", 1);
 		else if (menu_sel == MI_BIOS && bios_path[0]) draw_footer("Enter choose   \x1e boot.rom", 0);
 		else if (!mcd_loaded() && !cart_in) draw_footer("Choose a disc or cartridge", 0);
+		else if (mcd_is_chd()) { char b[40]; pi_stats(b, sizeof(b)); draw_footer(b, 0); }
 		else if (menu_sel >= MI_REGION && menu_sel <= MI_AUTO) draw_footer("\x1e \x1f change   Esc close", 0);
 		else draw_footer("Enter select   Esc close", 0);
 	}

@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 
-#define PATH_LEN 288   // a folder (up to 128) + a long file name (up to 128)
+#define PATH_LEN 260   // a folder (up to 128) + "/" + a long file name (up to 128) + 0 (0.30: 260, was 288, for the stack)
 
 void *memcpy(void *d, const void *s, size_t n);
 void *memmove(void *d, const void *s, size_t n);

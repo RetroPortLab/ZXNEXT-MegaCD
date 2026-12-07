@@ -41,7 +41,7 @@ typedef struct {
 	uint8_t file;           // which FILE line of the .cue (0 the first)
 } track_t;
 
-#define MAX_TRACKS 95       // (0.26: was 99, for 64 bytes of stack; no Mega CD disc has so many)
+#define MAX_TRACKS 92       // (0.26: 95, 0.30: 92, was 99: for the stack; no Mega CD disc has so many)
 static track_t trk[MAX_TRACKS + 1];
 static int ntrk;                 // toc.last
 static int32_t toc_end;
@@ -631,3 +631,5 @@ void mcd_poll(void)
 	if (has_command) { send_status(); has_command = 0; }
 	update();
 }
+
+int mcd_is_chd(void) { return is_chd; }

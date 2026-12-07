@@ -20,6 +20,7 @@ void mcd_unload(void);                              // no disc (tray open)
 void mcd_reset(void);                               // the console restarts
 void mcd_poll(void);                                // often: commands, status, sectors
 int  mcd_loaded(void);
+int  mcd_is_chd(void);     // 0.30
 int  mcd_tracks(void);
 
 #endif

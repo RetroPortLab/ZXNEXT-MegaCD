@@ -50,6 +50,13 @@ static uint32_t s_t;
 // stream of the file's pieces loses bytes there.  Each piece the Pi has to
 // ask for again doubles the pause; 128 KB without one shortens it.
 static uint32_t pace, pace_ok;
+// 0.30: a readout for the menu while a .chd plays: pieces of the file the
+// Pi asked for again, sectors that took over 25 ms, the longest, the pause
+static uint32_t st_lost, st_slow, st_max;
+void pi_stats(char *b, int n)
+{
+	snprintf_(b, n, "Pi: lost %u slow %u max %ums p%u", (unsigned)st_lost, (unsigned)st_slow, (unsigned)st_max, (unsigned)pace);
+}
 static void put(uint8_t c)
 {
 	PI_DATA = c;                                     // (the write waits while one goes out)
@@ -88,7 +95,7 @@ static int next_pkt(int *len)
 	int n = pi_getb();
 	n |= pi_getb() << 8;
 	if (t == 'R') {
-		if (rd_len) { pace = pace ? (pace < 8 ? pace * 2 : 8) : 2; pace_ok = 0; }       // asked again: lost (0.29: 8 at most: CD audio needs ~120 KB/s of the file)
+		if (rd_len) { pace = pace ? (pace < 8 ? pace * 2 : 8) : 2; pace_ok = 0; st_lost++; }       // asked again: lost (0.29: 8 at most: CD audio needs ~120 KB/s of the file)
 		rd_off = pi_get32(); rd_len = pi_get32();
 		return 0;
 	}
@@ -269,7 +276,7 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 	pi_drop();
 	if (!start()) { *why = seen ? "The Pi didn't start mcdpi" : "No answer from the Pi"; return 0; }
 	served = 0;
-	pace = 0; pace_ok = 0;
+	pace = 0; pace_ok = 0; st_lost = st_slow = st_max = 0;
 	pkt32('O', (uint32_t)f_size(f));
 	int n = wait_pkt('T', 3000);
 	if (n <= 0) {
@@ -314,7 +321,12 @@ int pi_sector(int32_t lba, int ask)
 		if (millis() - s_t > 1000) { PI_CTRL = div | RESTART; s_sent = done; s_on = 0; }
 		return 0;
 	}
-	if (s_on && s_lba == lba) { s_on = 0; return 1; }
+	if (s_on && s_lba == lba) {
+		uint32_t ms = millis() - s_t;               // (0.30: for the menu's readout)
+		if (ms > st_max) st_max = ms;
+		if (ms > 25) st_slow++;
+		s_on = 0; return 1;
+	}
 	s_on = 0;
 	if (ask) {
 		PI_CTRL = div | GATE;
