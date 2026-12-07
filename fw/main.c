@@ -12,7 +12,7 @@
 #include "fatfs/ff.h"
 #include "mcd.h"
 
-#define VERSION "NEXTMegaCD 0.18"
+#define VERSION "NEXTMegaCD 0.19"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
