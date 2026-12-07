@@ -39,10 +39,10 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     4           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     5           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
-#define NSLOT     8           // decoded hunks kept (0.26: 8, was 4)
-#define AHEAD     3           // hunks read ahead of the one playing (0.26: 3, was 1)
+#define NSLOT     10          // decoded hunks kept (0.29: 10, was 8)
+#define AHEAD     6           // hunks read ahead of the one playing (0.29: 6, about 0.6 s of audio)
 
 static struct termios tio_saved;
 static int tio_ok;

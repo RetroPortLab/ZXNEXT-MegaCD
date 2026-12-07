@@ -10,7 +10,7 @@
 // Starting it: the Pi's serial console (115200 baud, prompt "SUP> "), as
 // .pisend and the NextPi tools do: admin mode, mcdpi copied to /tmp in
 // base64 if it isn't there yet (it stays until the Pi is switched off), then
-// run; it answers "MCDPI4 3" and both sides go to 3 Mbit/s.
+// run; it answers "MCDPI5 3" and both sides go to 3 Mbit/s.
 //
 // GPL-3.0
 #include "lib.h"
@@ -88,7 +88,7 @@ static int next_pkt(int *len)
 	int n = pi_getb();
 	n |= pi_getb() << 8;
 	if (t == 'R') {
-		if (rd_len) { pace = pace ? (pace < 24 ? pace * 2 : 32) : 4; pace_ok = 0; }     // asked again: lost (0.26: 32 at most)
+		if (rd_len) { pace = pace ? (pace < 8 ? pace * 2 : 8) : 2; pace_ok = 0; }       // asked again: lost (0.29: 8 at most: CD audio needs ~120 KB/s of the file)
 		rd_off = pi_get32(); rd_len = pi_get32();
 		return 0;
 	}
@@ -108,7 +108,7 @@ static void serve(void)
 	if (f_lseek(pf, rd_off) != FR_OK || f_read(pf, pbuf, n, &n) != FR_OK || !n) { rd_len = 0; return; }
 	pkt('F', (const uint8_t *)&rd_off, 4, pbuf, n);
 	rd_off += n; rd_len -= n; served += n;
-	if ((pace_ok += n) >= 32768) { pace_ok = 0; pace -= (pace + 3) / 4; }       // (0.26: 32 KB, was 128)
+	if ((pace_ok += n) >= 16384) { pace_ok = 0; if (pace) pace--; }             // (0.29: one less each 16 KB)
 }
 
 // a packet of type t (or E); the Pi's reads answered meanwhile
@@ -195,7 +195,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to /tmp/mcdpi4, in base64 (one line at a
+// mcdpi.gz from the core's folder to /tmp/mcdpi5, in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -218,7 +218,7 @@ static int upload(void)
 		ok = wait_for("\n", 1000);
 	}
 	f_close(&f);
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi4 && chmod +x /tmp/mcdpi4; rm -f /tmp/m.gz\r");
+	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi5 && chmod +x /tmp/mcdpi5; rm -f /tmp/m.gz\r");
 	return ok && wait_for("SUP", 5000);
 }
 
@@ -242,15 +242,15 @@ static int start(void)
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
 		// (the command's own echo has HA''VE and NE''ED split)
-		puts_("test -x /tmp/mcdpi4 && echo HA''VE || echo NE''ED\r");
+		puts_("test -x /tmp/mcdpi5 && echo HA''VE || echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
-		puts_("/tmp/mcdpi4\r");
+		puts_("/tmp/mcdpi5\r");
 		ok = 0;
-		if (wait_for("MCDPI4 ", 5000)) {
+		if (wait_for("MCDPI5 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
 			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));
