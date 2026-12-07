@@ -23,10 +23,12 @@ void  strlcat_(char *d, const char *s, size_t n);
 static inline int tolower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
 static inline int toupper(int c) { return (c >= 'a' && c <= 'z') ? c - 32 : c; }
 
-// one 4 KB buffer shared by jobs that never run at the same time:
-// the Amiga Forever key while a Kickstart loads, a .cue file being parsed,
-// the CD32 save memory being loaded or written
-extern uint8_t scratch[3072];
+// one 2 KB buffer shared by jobs that never run at the same time: the file
+// list, a BIOS, cartridge or backup RAM being loaded or written, the settings
+// (0.18: was 3 KB, the settings in the last 1 KB; the list is never needed
+// again after a save, so they share the start, and the 1 KB went to the BIOS
+// choice)
+extern uint8_t scratch[2048];
 
 // debug text out of the UART (joystick port pin 7): only in a firmware built
 // with "make EXTRA=-DUART_DEBUG", to keep the room for the menu's features

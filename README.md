@@ -9,7 +9,7 @@ Port Lab).
 
 ![NEXTMegaCD](assets/core_megacd.png)
 
-> **Status: 0.17, the first builds.** Everything is written, but it has not
+> **Status: 0.18, the first builds.** Everything is written, but it has not
 > been built or run on a Next yet. The big question is whether the whole
 > Mega CD fits the KS3's FPGA (an XC7A35T, which SNESNext already fills to
 > 97 %): two 68000s, the Mega Drive's VDP and sound, and the Mega CD's gate
@@ -39,8 +39,10 @@ Port Lab).
   no cartridge save RAM, no SVP), chosen from the same list as the discs.
 - Discs as `.cue` + `.bin`: one `.bin` for the whole disc, or one per track.
   Data tracks of 2048 or 2352 bytes a sector. (No `.chd` yet.)
-- The Mega CD BIOS from the SD card (`boot.rom`; not included), with a
-  `cd_bios.rom` next to a disc used for that disc instead.
+- The Mega CD BIOS from the SD card (not included), chosen in the menu: any
+  `.bin` or `.rom` file (128 KB; a byte-swapped dump is turned round). With
+  none chosen, a `cd_bios.rom` next to a disc is used for that disc, else
+  `\megacd\boot.rom`.
 - The backup RAM (game saves) kept in `\megacd\backup.brm`, written a moment
   after a game saves.
 - Region: from the BIOS, or set to USA, Europe or Japan.
@@ -67,14 +69,15 @@ Port Lab).
 2. Copy the release's `megacd` folder to the root of the card, as `\megacd`.
    **This folder must exist.** The core keeps its settings and the backup RAM
    there and does not create it.
-3. Put the BIOS in `\megacd` as `boot.rom`.
+3. Put the BIOS in `\megacd` (any name ending `.bin` or `.rom`) and choose it
+   with **BIOS** in the menu, or name it `boot.rom` and it is used as it is.
 4. Put your discs in `\megacd`, one folder per game is tidiest.
 5. Open the Next's **Select Core** screen and choose **Mega CD**.
 
 | Path | What it is |
 | --- | --- |
 | `\machines\megacd\core3.bit`, `core.cfg`, `core.nxi` | The core, its name and its picture for the cores screen |
-| `\megacd\boot.rom` | The Mega CD BIOS (not included) |
+| `\megacd\boot.rom` | The Mega CD BIOS when none is chosen in the menu (not included) |
 | `\megacd\<game>\<game>.cue`, `.bin` | A disc |
 | `\megacd\<game>\cd_bios.rom` | A BIOS for that game only (optional) |
 | `\megacd\nextmegacd.cfg` | Settings, written by the core |
@@ -99,6 +102,7 @@ Port Lab).
 | Disc | Opens the disc list (`.cue` files) |
 | Eject disc | Takes the disc out (the BIOS's CD player then shows no disc) |
 | Reset console | Restarts the console |
+| BIOS | Opens a list of BIOS files (`.bin`, `.rom`, up to 256 KB) and restarts the console with the one chosen, kept in the settings. Left goes back to `boot.rom` |
 | Controls | Mega Drive pads on or off, 3- or 6-button pads for games, which port is player 1 |
 | Console options | Sprite limit (normal / high), FM chip (YM2612 / YM3438), CRAM dots, backup RAM cartridge (128 KB, kept in `\megacd\ramcart.brm`), border (the VDP's border, framed as a TV shows it), composite blend, H32 width (stretched / narrow as a TV), 720p scaling (smooth / sharp whole pixels), audio filter (off / soft ~5 kHz / Model 1-like ~3.6 kHz), audio boost (off / x2 / x4) |
 | Region | Auto (as the BIOS says), USA, Europe (PAL 50 Hz) or Japan |
@@ -154,10 +158,10 @@ MiSTer keeps in block RAM, are in the KS3's SRAM here.
 
 ## Building from source
 
-Double-click `build_all_0.17.bat` (Vivado 2020.2 or newer, the free edition).
+Double-click `build_all_0.18.bat` (Vivado 2020.2 or newer, the free edition).
 It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 (a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
-`release\NEXTMegaCD_0.17.zip`.
+`release\NEXTMegaCD_0.18.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
 need clang and ld.lld: `make -C fw`.

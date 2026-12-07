@@ -12,7 +12,7 @@
 #include "fatfs/ff.h"
 #include "mcd.h"
 
-#define VERSION "NEXTMegaCD 0.17"
+#define VERSION "NEXTMegaCD 0.18"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -54,6 +54,7 @@ static int home_card;            // the card with /megacd: the default drive
 
 // ------------------------------------------------------------ settings
 static char disc_path[PATH_LEN] = "";
+static char bios_path[PATH_LEN] = "";   // (0.18) the BIOS chosen in the menu, a .bin or .rom ("": boot.rom)
 static uint8_t pads_hold;        // pads kept from the console: menu just closed, or Start + Z, until every button is up
 static uint8_t mdpad = 1;        // scan Mega Drive pads
 static uint8_t pad3;             // 3-button pads for the games
@@ -99,10 +100,10 @@ static const struct { const char *key; uint8_t *v; uint8_t max; } cfg_num[] = {
 
 static void cfg_save(void)
 {
-	FIL f; UINT n; char *line = (char *)scratch + 2048;
+	FIL f; UINT n; char *line = (char *)scratch;
 	if (f_open(&f, cfg_name(), FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return;
-	snprintf_(line, 1000, "disc=%s\nregion=%s\naspect=%s\nhdmi_video=%s\nvga=%s\nsprite_limit=%s\nfm_chip=%s\n",
-	          disc_path, region_cfg[region & 3], aspect43 ? "4:3" : "wide", hdmi720 ? "720p" : "480p",
+	snprintf_(line, 1000, "disc=%s\nbios=%s\nregion=%s\naspect=%s\nhdmi_video=%s\nvga=%s\nsprite_limit=%s\nfm_chip=%s\n",
+	          disc_path, bios_path, region_cfg[region & 3], aspect43 ? "4:3" : "wide", hdmi720 ? "720p" : "480p",
 	          vga_mode == 1 ? "31k" : vga_mode == 2 ? "15k" : "auto",
 	          sprlimit ? "high" : "normal", ym3438 ? "ym3438" : "ym2612");
 	for (unsigned i = 0; i < CFG_NUMS; i++) { int l = strlen(line); snprintf_(line + l, 1000 - l, "%s=%u\n", cfg_num[i].key, *cfg_num[i].v); }
@@ -149,6 +150,7 @@ static __attribute__((noinline)) void cfg_load(void)
 		if (v) {
 			*v++ = 0;
 			if (!strcmp(l, "disc")) strlcpy_(disc_path, v, sizeof(disc_path));
+			else if (!strcmp(l, "bios")) strlcpy_(bios_path, v, sizeof(bios_path));
 			else if (!strcmp(l, "region")) { for (int i = 0; i < 4; i++) if (!strcmp(v, region_cfg[i])) region = i; }
 			else if (!strcmp(l, "aspect")) aspect43 = v[0] == '4';
 			else if (!strcmp(l, "hdmi_video")) hdmi720 = !strcmp(v, "720p");
@@ -298,15 +300,18 @@ static void brm_poll(void)
 }
 
 // ------------------------------------------------------------ BIOS
+// The BIOS chosen in the menu (0.18: any .bin or .rom file), else
 // cd_bios.rom in the disc's folder, else /megacd/boot.rom (MiSTer's names);
-// loaded big-endian into the SRAM as the 68000 reads it.  Its header gives
-// the region (0x1F0: J, U, E).
+// loaded big-endian into the SRAM as the 68000 reads it (a byte-swapped
+// dump, "ESAG" at 0x100, is turned round).  Its header gives the region
+// (0x1F0: J, U, E).
 // (path buffers shared: disc_insert's two are free again by the time
 // console_start and bios_file use them)
 static char tmp_a[128], tmp_b[PATH_LEN];
 static int bios_file(const char *dir, FIL *f)
 {
 	char *p = tmp_b;
+	if (bios_path[0] && f_open(f, bios_path, FA_READ) == FR_OK) return 3;
 	if (dir[0]) {
 		snprintf_(p, PATH_LEN, "%s/cd_bios.rom", dir);
 		if (f_open(f, p, FA_READ) == FR_OK) return 2;
@@ -318,11 +323,14 @@ static int bios_load(const char *dir)
 {
 	FIL f; UINT n;
 	int which = bios_file(dir, &f);
-	if (!which) { strlcpy_(status_msg, "Put boot.rom in /megacd", sizeof(status_msg)); return 0; }
+	if (!which) { strlcpy_(status_msg, "Choose a BIOS (.bin .rom)", sizeof(status_msg)); return 0; }
 	uint32_t a = 0;
+	int swap = 0;
 	bios_region = 0;
 	while (a < BIOS_SIZE) {
 		if (f_read(&f, scratch, 2048, &n) != FR_OK || !n) break;
+		if (a == 0 && n > 0x101) swap = scratch[0x100] == 'E' && scratch[0x101] == 'S';
+		if (swap) for (UINT i = 0; i + 1 < n; i += 2) { uint8_t t = scratch[i]; scratch[i] = scratch[i + 1]; scratch[i + 1] = t; }
 		if (a == 0 && n > 0x1F0) {
 			uint8_t r = scratch[0x1F0];
 			bios_region = r == 'J' ? 3 : r == 'E' ? 2 : r == 'U' ? 1 : 0;
@@ -468,6 +476,7 @@ static int disc_insert(const char *path)
 static int menu_mode, menu_sel, menu_top;
 static int file_count, wn, wrank;
 static uint8_t wmode, wkeyed;
+static uint8_t pick_bios;        // (0.18) the list shows BIOS files (.bin .rom), not games
 static char cur_dir[128] = "/megacd";
 
 static const char *basename_(const char *p) { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }
@@ -521,7 +530,9 @@ static void win_load(const char *key, int mode)
 		if (fi.fattrib & (AM_HID | AM_SYS)) continue;
 		int dir = (fi.fattrib & AM_DIR) != 0;
 		const char *ext = strrchr(fi.fname, '.');
-		int match = ext && (!strcasecmp(ext, ".cue") || !strcasecmp(ext, ".md") || !strcasecmp(ext, ".gen"));
+		// (a BIOS is 128 KB: the bigger .bin files are disc tracks)
+		int match = !ext ? 0 : pick_bios ? (!strcasecmp(ext, ".bin") || !strcasecmp(ext, ".rom")) && fi.fsize <= 0x40000
+		                               : !strcasecmp(ext, ".cue") || !strcasecmp(ext, ".md") || !strcasecmp(ext, ".gen");
 		if (!dir && !match) continue;
 		win_add(dir ? 1 : 2, fi.fname);
 	}
@@ -542,7 +553,7 @@ static void win_start(const char *name)
 // ------------------------------------------------------------ menu
 enum { M_MAIN, M_FILES, M_CTRL, M_OPTS };
 enum { OI_SPR, OI_FM, OI_DOTS, OI_RCART, OI_BORDER, OI_BLEND, OI_H32, OI_SHARP, OI_FILT, OI_BOOST, OI_BACK, OPT_ITEMS };
-enum { MI_DISC, MI_EJECT, MI_RESET, MI_CTRL, MI_OPTS, MI_REGION, MI_ASPECT, MI_SCAN, MI_HDMI, MI_TIMING, MI_VGA, MI_AUTO, MI_EXIT, MAIN_ITEMS };
+enum { MI_DISC, MI_EJECT, MI_RESET, MI_BIOS, MI_CTRL, MI_OPTS, MI_REGION, MI_ASPECT, MI_SCAN, MI_HDMI, MI_TIMING, MI_VGA, MI_AUTO, MI_EXIT, MAIN_ITEMS };
 enum { CI_MDPAD, CI_PAD3, CI_SWAP, CI_BACK, CTRL_ITEMS };
 
 static int scroll_t, scroll_on;
@@ -593,6 +604,8 @@ static void draw_menu(void)
 			                    osd_item(l, cart_in ? IC_KICK : IC_CD, cart_in ? "Cartridge" : "Disc", sel ? scrolled(g, 23) : g, sel, 0); break; }
 			case MI_EJECT:    osd_item(l, IC_EJECT, cart_in ? "Remove cartridge" : "Eject disc", 0, sel, 0); break;
 			case MI_RESET:    osd_item(l, IC_RESET, "Reset console", 0, sel, 0); break;
+			case MI_BIOS:     { const char *b = bios_path[0] ? basename_(bios_path) : "boot.rom";
+			                    osd_item(l, IC_CHIPSET, "BIOS", sel ? scrolled(b, 23) : b, sel, 0); break; }
 			case MI_CTRL:     osd_item(l, IC_JOYSTICK, "Controls", "pads", sel, 0); break;
 			case MI_OPTS:     osd_item(l, IC_CHIPSET, "Console options", 0, sel, 0); break;
 			case MI_REGION:   if (!region) { snprintf_(v, sizeof(v), "Auto: %s", region_names[eff_region()]); osd_item(l, IC_MACHINE, "Region", v, sel, 1); }
@@ -610,10 +623,11 @@ static void draw_menu(void)
 			case MI_EXIT:     osd_item(l, IC_EXIT, "Exit menu", 0, sel, 0); break;
 			}
 		}
-		osd_rule(1 + MI_EJECT); osd_rule(1 + MI_RESET); osd_rule(1 + MI_OPTS); osd_rule(1 + MI_VGA); osd_rule(1 + MI_AUTO);
+		osd_rule(1 + MI_EJECT); osd_rule(1 + MI_BIOS); osd_rule(1 + MI_OPTS); osd_rule(1 + MI_VGA); osd_rule(1 + MI_AUTO);
 		if (!sd_mounted) draw_footer("No SD card / FAT32", 1);
 		else if (status_msg[0]) draw_footer(status_msg, 1);
-		else if (!running) draw_footer("Put boot.rom in /megacd", 1);
+		else if (!running) draw_footer("Choose a BIOS (.bin .rom)", 1);
+		else if (menu_sel == MI_BIOS && bios_path[0]) draw_footer("Enter choose   \x1e boot.rom", 0);
 		else if (!mcd_loaded() && !cart_in) draw_footer("Choose a disc or cartridge", 0);
 		else if (menu_sel >= MI_REGION && menu_sel <= MI_AUTO) draw_footer("\x1e \x1f change   Esc close", 0);
 		else draw_footer("Enter select   Esc close", 0);
@@ -648,11 +662,11 @@ static void draw_menu(void)
 		draw_footer(menu_sel == CI_BACK ? "Enter select   Esc back" : "\x1e \x1f change   Esc back", 0);
 	}
 	else {
-		draw_title("Choose a game");
+		draw_title(pick_bios ? "Choose a BIOS" : "Choose a game");
 		for (int i = 0; i < 13; i++) {
 			int n = menu_top + i;
 			if (i >= wn) break;
-			const char *ic = ISDIR(n) ? (strcmp(FNAME(n), "..") ? IC_FOLDER : IC_PARENT) : IC_CD;
+			const char *ic = ISDIR(n) ? (strcmp(FNAME(n), "..") ? IC_FOLDER : IC_PARENT) : pick_bios ? IC_CHIPSET : IC_CD;
 			const char *nm = !strcmp(FNAME(n), "..") ? "Parent folder" :
 			                 is_card_name(FNAME(n)) ? (FNAME(n)[0] == '0' ? "SD card 0" : "SD card 1") : FNAME(n);
 			if (n == menu_sel) {
@@ -666,8 +680,8 @@ static void draw_menu(void)
 		osd_print(1, v, 0);
 		osd_style(1, ST_DIM);
 		osd_rule(1);
-		if (!file_count) osd_item(3, 0, "No games here", 0, 0, 0);
-		draw_footer(".cue discs, .md .gen cartridges", 0);
+		if (!file_count) osd_item(3, 0, pick_bios ? "No BIOS files here" : "No games here", 0, 0, 0);
+		draw_footer(pick_bios ? ".bin .rom Mega CD BIOS files" : ".cue discs, .md .gen cartridges", 0);
 	}
 	osd_update();
 }
@@ -683,14 +697,18 @@ static void menu_open(void)
 
 static void menu_close(void) { osd_show(0); pads_hold = 1; core_write(); }
 
-static void open_files(void)
+// the file list for a game, or (bios) for the BIOS, at the one chosen last
+static void open_files(int bios)
 {
+	const char *p = bios ? bios_path : disc_path;
 	menu_mode = M_FILES;
-	if (disc_path[0]) {
-		folder_of(disc_path, cur_dir, sizeof(cur_dir));
+	pick_bios = bios;
+	if (p[0]) {
+		folder_of(p, cur_dir, sizeof(cur_dir));
 		DIR d; if (f_opendir(&d, cur_dir[0] ? cur_dir : "/") != FR_OK) strcpy(cur_dir, "/megacd"); else f_closedir(&d);
 	}
-	win_start(disc_path[0] ? basename_(disc_path) : 0);
+	else if (bios) strcpy(cur_dir, "/megacd");
+	win_start(p[0] ? basename_(p) : 0);
 }
 
 static __attribute__((noinline)) void menu_key(int k)
@@ -706,7 +724,13 @@ static __attribute__((noinline)) void menu_key(int k)
 		case MK_ESC: case MK_BACK: menu_close(); return;
 		case MK_LEFT: case MK_RIGHT: case MK_ENTER:
 			switch (menu_sel) {
-			case MI_DISC:   if (k == MK_ENTER || k == MK_RIGHT) open_files(); break;
+			case MI_DISC:   if (k == MK_ENTER || k == MK_RIGHT) open_files(0); break;
+			case MI_BIOS:   if (k == MK_ENTER || k == MK_RIGHT) open_files(1);
+			                else if (bios_path[0]) {                 // Left: back to boot.rom
+			                    bios_path[0] = 0; cfg_save();
+			                    status_msg[0] = 0;
+			                    console_start(disc_path[0] ? disc_path : 0);
+			                } break;
 			case MI_EJECT:  if (k == MK_ENTER) {
 			                    int was_cart = cart_in;
 			                    mcd_unload(); disc_path[0] = 0; cfg_save();
@@ -787,7 +811,7 @@ static __attribute__((noinline)) void menu_key(int k)
 			if (menu_top + wn < file_count) { menu_top += wn; win_load(SLOTP(wn - 1), 0); menu_sel = menu_top; }
 			else if (file_count) menu_sel = file_count - 1;
 			break;
-		case MK_ESC: case MK_BACK: menu_mode = M_MAIN; menu_sel = MI_DISC; break;
+		case MK_ESC: case MK_BACK: menu_mode = M_MAIN; menu_sel = pick_bios ? MI_BIOS : MI_DISC; break;
 		case MK_ENTER:
 			if (!file_count) break;
 			if (ISDIR(menu_sel)) {
@@ -801,6 +825,15 @@ static __attribute__((noinline)) void menu_key(int k)
 				snprintf_(path, sizeof(path), "%s/%s", cur_dir, FNAME(menu_sel));
 				draw_footer("Loading...", 0); osd_update();
 				status_msg[0] = 0;
+				if (pick_bios) {
+					// the BIOS: kept in the settings, and the console starts
+					// again with it (and the game that was in)
+					strlcpy_(bios_path, path, sizeof(bios_path));
+					cfg_save();
+					menu_mode = M_MAIN; menu_sel = MI_BIOS;
+					if (console_start(disc_path[0] ? disc_path : 0)) { menu_close(); return; }
+					break;
+				}
 				int ok = disc_insert(path);
 				menu_mode = M_MAIN; menu_sel = MI_DISC;
 				if (ok && (mcd_loaded() || cart_in)) {
