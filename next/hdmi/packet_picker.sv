@@ -190,11 +190,8 @@ begin
             packet_type <= 8'h82;
             auxiliary_video_information_info_frame_sent <= 1'b1;
         end
-        else if (!source_product_description_info_frame_sent)
-        begin
-            packet_type <= 8'h83;
-            source_product_description_info_frame_sent <= 1'b1;
-        end
+        // (NEXTMegaCD 0.22: no source product description InfoFrame, which
+        // is optional, for the LUTs)
         else
             packet_type <= 8'd0;
     end

@@ -35,16 +35,14 @@ localparam OSD_HDR      = 12'd0;
 reg        osd_enable;
 (* ramstyle="no_rw_check" *) reg  [7:0] osd_buffer[0:4095];
 
-reg        info = 0;
-reg  [8:0] infoh;
-reg  [8:0] infow;
-reg [21:0] infox;
-reg [21:0] infoy;
-reg [21:0] osd_h;
-reg [21:0] osd_t;
-reg [21:0] osd_w;
+// NEXTMegaCD 0.22: MiSTer's info box and rotation are never used here, so
+// they are constants, and the counters are 12 bits (720p at most): ~250 LUTs
+wire       info = 1'b0;
+reg [11:0] osd_h;
+reg [11:0] osd_t;
+reg [11:0] osd_w;
 
-reg  [1:0] rot = 0;
+wire [1:0] rot = 2'd0;
 
 // AmigaNext: colours per text line (16 lines).  Command 0x60 then 48 bytes:
 // 16 text colours, 16 background colours (both RRRGGGBB), then 16 flag
@@ -63,9 +61,9 @@ always@(posedge clk_sys) begin : vfix_blk1
 	reg        old_strobe;
 	reg        highres = 0;
 
-	osd_t <= rot[0] ? OSD_WIDTH : (OSD_HEIGHT<<1);
-	osd_h <= rot[0] ? (info ? infow : OSD_WIDTH) : info ? infoh : (OSD_HEIGHT<<highres);
-	osd_w <= rot[0] ? (info ? infoh : (OSD_HEIGHT<<highres)) : (info ? infow : OSD_WIDTH);
+	osd_t <= OSD_HEIGHT<<1;
+	osd_h <= OSD_HEIGHT<<highres;
+	osd_w <= OSD_WIDTH;
 
 	old_strobe <= io_strobe;
 
@@ -82,7 +80,7 @@ always@(posedge clk_sys) begin : vfix_blk1
 				// command 0x40: OSDCMDENABLE, OSDCMDDISABLE
 				if(io_din[7:4] == 4) begin
 					if(!io_din[0]) {osd_status,highres} <= 0;
-					else {osd_status,info} <= {~io_din[2] & ~io_din[3],io_din[2]};
+					else osd_status <= ~io_din[2] & ~io_din[3];
 					bcnt  <= 0;
 				end
 				// command 0x20: OSDCMDWRITE
@@ -92,13 +90,6 @@ always@(posedge clk_sys) begin : vfix_blk1
 				end
 			end else begin
 				// command 0x40: OSDCMDENABLE, OSDCMDDISABLE
-				if(cmd[7:4] == 4) begin
-					if(bcnt == 0) infox <= io_din[11:0];
-					if(bcnt == 1) infoy <= io_din[11:0];
-					if(bcnt == 2) infow <= {io_din[5:0], 3'b000};
-					if(bcnt == 3) infoh <= {io_din[5:0], 3'b000};
-					if(bcnt == 4) rot   <= io_din[1:0];
-				end
 
 				// command 0x20: OSDCMDWRITE
 				if(cmd[7:5] == 'b001) osd_buffer[bcnt] <= io_din[7:0];
@@ -120,8 +111,8 @@ end
 
 (* direct_enable *) reg ce_pix;
 always @(posedge clk_video) begin : vfix_blk2
-	reg [21:0] cnt = 0;
-	reg [21:0] pixsz, pixcnt;
+	reg [11:0] cnt = 0;
+	reg [11:0] pixsz, pixcnt;
 	reg deD;
 
 	cnt <= cnt + 1'd1;
@@ -134,7 +125,7 @@ always @(posedge clk_video) begin : vfix_blk2
 	if(~deD && de_in) cnt <= 0;
 
 	if(deD && ~de_in) begin
-		pixsz  <= (((cnt+1'b1) >> (9-rot[0])) > 1) ? (((cnt+1'b1) >> (9-rot[0])) - 1'd1) : 22'd0;
+		pixsz  <= (((cnt+1'b1) >> 9) > 1) ? (((cnt+1'b1) >> 9) - 1'd1) : 12'd0;
 		pixcnt <= 0;
 	end
 end
@@ -144,12 +135,11 @@ reg        osd_pixel;
 reg  [3:0] osd_line;
 reg  [7:0] pix_fg, pix_bg;
 reg        pix_solid;
-reg [21:0] v_cnt;
+reg [11:0] v_cnt;
 reg        v_cnt_h, v_cnt_1, v_cnt_2, v_cnt_3, v_cnt_4;
-reg [21:0] v_osd_start_h, v_osd_start_1, v_osd_start_2, v_osd_start_3, v_osd_start_4, v_osd_start_5;
-reg [21:0] v_info_start_h, v_info_start_1, v_info_start_2, v_info_start_3, v_info_start_4, v_info_start_5;
+reg [11:0] v_osd_start_h, v_osd_start_1, v_osd_start_2, v_osd_start_3, v_osd_start_4, v_osd_start_5;
 
-wire [21:0] osd_h_hdr = (info || rot) ? osd_h : (osd_h + OSD_HDR);
+wire [11:0] osd_h_hdr = osd_h + OSD_HDR;
 
 // pipeline the comparisons a bit
 always @(posedge clk_video) if(ce_pix) begin
@@ -165,13 +155,6 @@ always @(posedge clk_video) if(ce_pix) begin
 	v_osd_start_3 <= (v_cnt-(osd_h_hdr + (osd_h_hdr<<1)))>>1;
 	v_osd_start_4 <= (v_cnt-(osd_h_hdr<<2))>>1;
 	v_osd_start_5 <= (v_cnt-(osd_h_hdr + (osd_h_hdr<<2)))>>1;
-
-	v_info_start_h <= rot[0] ? infox : infoy;
-	v_info_start_1 <= rot[0] ? infox : infoy;
-	v_info_start_2 <= rot[0] ? (infox<<1) : (infoy<<1);
-	v_info_start_3 <= rot[0] ? (infox + (infox << 1)) : (infoy + (infoy << 1));
-	v_info_start_4 <= rot[0] ? (infox << 2) : (infoy << 2);
-	v_info_start_5 <= rot[0] ? (infox + (infox << 2)) : (infoy + (infoy << 2));
 end
 
 always @(posedge clk_video) begin : vfix_blk3
@@ -179,13 +162,12 @@ always @(posedge clk_video) begin : vfix_blk3
 	reg  [2:0] osd_div;
 	reg  [2:0] multiscan;
 	reg  [7:0] osd_byte; 
-	reg [23:0] h_cnt;
-	reg [21:0] dsp_width;
-	reg [21:0] osd_vcnt;
-	reg [21:0] h_osd_start;
-	reg [21:0] v_osd_start;
-	reg [21:0] osd_hcnt;
-	reg [21:0] osd_hcnt2;
+	reg [15:0] h_cnt;
+	reg [11:0] dsp_width;
+	reg [11:0] osd_vcnt;
+	reg [11:0] h_osd_start;
+	reg [11:0] v_osd_start;
+	reg [11:0] osd_hcnt;
 	reg        osd_de1,osd_de2;
 	reg  [1:0] osd_en;
 	reg        f1;
@@ -197,28 +179,24 @@ always @(posedge clk_video) begin : vfix_blk3
 		if(~&h_cnt) h_cnt <= h_cnt + 1'd1;
 
 		if(~&osd_hcnt)  osd_hcnt  <= osd_hcnt + 1'd1;
-		if(~&osd_hcnt2) osd_hcnt2 <= osd_hcnt2 + 1'd1;
 
 		if (h_cnt == h_osd_start) begin
 			osd_de[0] <= osd_en[1] && osd_h && (
 		                  osd_vcnt[11] ? (osd_vcnt[7] && (osd_vcnt[6:0] >= 4) && (osd_vcnt[6:0] < 19)) :
-								(info && (rot == 3)) ? !osd_vcnt[21:8] :
 			               (osd_vcnt < osd_h)
 								);
 			osd_hcnt <= 0;
-			osd_hcnt2 <= 0;
-			if(info && rot == 1) osd_hcnt2 <= 22'd128-infoh;
 		end
 		if (osd_hcnt+1 == osd_w) osd_de[0] <= 0;
 
 		// falling edge of de
-		if(!de_in && deD) dsp_width <= h_cnt[21:0];
+		if(!de_in && deD) dsp_width <= h_cnt[11:0];
 
 		// rising edge of de
 		if(de_in && !deD) begin
 			h_cnt <= 0;
 			v_cnt <= v_cnt + 1'd1;
-			h_osd_start <= info ? (rot[0] ? infoy : infox) : (((dsp_width - osd_w)>>1) - 2'd2);
+			h_osd_start <= ((dsp_width - osd_w)>>1) - 2'd2;
 
 			if(h_cnt > {dsp_width, 2'b00}) begin
 				v_cnt <= 1;
@@ -231,28 +209,28 @@ always @(posedge clk_video) begin : vfix_blk3
 					half <= 0;
 					if(v_cnt_h) begin
 						multiscan <= 0;
-						v_osd_start <= info ? v_info_start_h : v_osd_start_h;
+						v_osd_start <= v_osd_start_h;
 						half <= 1;
 					end
-					else if(v_cnt_1 | (rot[0] & v_cnt_2)) begin
+					else if(v_cnt_1) begin
 						multiscan <= 0;
-						v_osd_start <= info ? v_info_start_1 : v_osd_start_1;
+						v_osd_start <= v_osd_start_1;
 					end
-					else if(rot[0] ? v_cnt_3 : v_cnt_2) begin
+					else if(v_cnt_2) begin
 						multiscan <= 1;
-						v_osd_start <= info ? v_info_start_2 : v_osd_start_2;
+						v_osd_start <= v_osd_start_2;
 					end
-					else if(rot[0] ? v_cnt_4 : v_cnt_3) begin
+					else if(v_cnt_3) begin
 						multiscan <= 2;
-						v_osd_start <= info ? v_info_start_3 : v_osd_start_3;
+						v_osd_start <= v_osd_start_3;
 					end
-					else if(rot[0] | v_cnt_4) begin
+					else if(v_cnt_4) begin
 						multiscan <= 3;
-						v_osd_start <= info ? v_info_start_4 : v_osd_start_4;
+						v_osd_start <= v_osd_start_4;
 					end
 					else begin
 						multiscan <= 4;
-						v_osd_start <= info ? v_info_start_5 : v_osd_start_5;
+						v_osd_start <= v_osd_start_5;
 					end
 				end
 			end
@@ -261,18 +239,17 @@ always @(posedge clk_video) begin : vfix_blk3
 			if(osd_div == multiscan) begin
 				osd_div <= 0;
 				if(~osd_vcnt[10]) osd_vcnt <= osd_vcnt + 1'd1 + half;
-				if(osd_vcnt == 'b100010011111 && ~info) osd_vcnt <= 0;
+				if(osd_vcnt == 'b100010011111) osd_vcnt <= 0;
 			end
 			if(v_osd_start == v_cnt) begin
 				{osd_div,osd_vcnt} <= 0;
-				if(info && rot == 3) osd_vcnt <= 22'd256-infow;
-				else if(OSD_HDR && !rot) osd_vcnt <= {~info, 3'b000, ~info, 7'b0000000};
+				if(OSD_HDR) osd_vcnt <= {~info, 3'b000, ~info, 7'b0000000};
 			end
 		end
 
-		osd_byte  <= osd_buffer[rot[0] ? ({osd_hcnt2[6:3], osd_vcnt[7:0]} ^ { {4{~rot[1]}}, {8{rot[1]}} }) : {osd_vcnt[7:3], osd_hcnt[7:0]}];
+		osd_byte  <= osd_buffer[{osd_vcnt[7:3], osd_hcnt[7:0]}];
 		osd_line  <= osd_vcnt[6:3];
-		osd_pixel <= osd_byte[rot[0] ? ((osd_hcnt2[2:0]-1'd1) ^ {3{~rot[1]}}) : osd_vcnt[2:0]];
+		osd_pixel <= osd_byte[osd_vcnt[2:0]];
 		pix_fg    <= line_fg[osd_line];
 		pix_bg    <= line_bg[osd_line];
 		pix_solid <= line_solid[osd_line];
