@@ -176,7 +176,9 @@ module host_soc #(
 	// NEXTMegaCD 0.20: the Pi accelerator's serial line (its GPIO 14 and 15),
 	// for CHD discs (fw/pi.c; the Pi's side is pi/mcdpi.c)
 	input             pi_rx,
-	output reg        pi_tx = 1
+	output reg        pi_tx = 1,
+	// 0.37: the Pi's GPIO 17, its mini UART's RTS: "full" (flow control)
+	input             pi_rts
 );
 
 // ---------------------------------------------------------------- CPU
@@ -359,8 +361,10 @@ integer ch;
 //           controller (0: they are thrown away), [17] raw: every byte goes
 //           to the FIFO (the Pi's console), [18] restart the framer, empty
 //           the FIFO
+//           [19] flow control: a byte waits to start while the Pi's RTS
+//           (GPIO 17) is not at [20], its "send" level (0.37)
 //        R  [7:0] sectors finished (sent or thrown away), [8] one is coming
-//           in, [9] a byte is going out
+//           in, [9] a byte is going out, [10] the RTS pin now
 // The framer: the Pi's packets are a type, a length (2 bytes, low first)
 // and the payload, all into a 64-byte FIFO for the firmware, except types
 // D1 (a data sector) and A1 (CD audio): 2352 bytes with no length, which go
@@ -400,6 +404,15 @@ reg  [7:0] pf_secs = 0;
 reg  [9:0] ptx_sr = 10'h3FF;
 reg  [3:0] ptx_n = 0;
 reg [15:0] ptx_c = 0;
+// 0.37: flow control.  The Pi's mini UART has an 8-byte FIFO and Linux
+// doesn't always empty it in time at 2.8 Mbit/s; with its auto-RTS on
+// (pi/mcdpi.c), RTS leaves the send level when 4 bytes are waiting, and a
+// byte doesn't start until it is back.  (At most ~37 ms held: a Pi that
+// stopped answering can't stop the control CPU for good.)
+reg        pi_flow = 0, pi_go = 0;
+reg  [2:0] prts_s = 0;
+reg        ptx_hold = 0;
+reg [20:0] ptx_hc = 0;
 wire       ptx_busy = (ptx_n != 4'd0);
 wire       prx_sec  = (prx_sr == 8'hD1) | (prx_sr == 8'hA1);
 
@@ -438,7 +451,13 @@ always @(posedge clk) begin
 	if (cdc_n != 0) cdc_n <= cdc_n - 4'd1; else cdc_wr <= 0;
 
 	// the Pi's line: out
-	if (ptx_busy) begin
+	prts_s <= {prts_s[1:0], pi_rts};
+	if (ptx_hold) begin
+		ptx_c <= 16'd0;
+		ptx_hc <= ptx_hc + 21'd1;
+		if (!pi_flow || prts_s[2] == pi_go || &ptx_hc) ptx_hold <= 0;
+	end
+	else if (ptx_busy) begin
 		if (ptx_c == pi_div) begin
 			ptx_c  <= 16'd0;
 			pi_tx  <= ptx_sr[0];
@@ -623,9 +642,10 @@ always @(posedge clk) begin
 				6'h30: begin cdc_d <= mem_wdata[15:0]; cdc_kind <= mem_wdata[17:16]; cdc_wr <= 1; cdc_n <= 4'd8; end
 				6'h31: begin stat_hi <= mem_wdata[7:0]; cdd_dm <= mem_wdata[8]; end
 				6'h32: begin cdd_stat <= {stat_hi, mem_wdata}; cdd_rec <= 1; rec_n <= 4'd8; end
-				6'h33: begin ptx_sr <= {1'b1, mem_wdata[7:0], 1'b0}; ptx_n <= 4'd10; ptx_c <= 16'd0; end
+				6'h33: begin ptx_sr <= {1'b1, mem_wdata[7:0], 1'b0}; ptx_n <= 4'd10; ptx_c <= 16'd0; ptx_hold <= 1; ptx_hc <= 0; end
 				6'h34: begin
 				           pi_div <= mem_wdata[15:0]; pi_gate <= mem_wdata[16]; pi_raw <= mem_wdata[17];
+				           pi_flow <= mem_wdata[19]; pi_go <= mem_wdata[20];
 				           if (mem_wdata[18]) begin pfr <= 3'd0; pf_r <= pf_w; end
 				       end
 				6'h27: begin brm_wd <= mem_wdata[7:0]; brm_we <= 1; end
@@ -682,7 +702,7 @@ always @(posedge clk) begin
 				           mem_rdata_io <= {23'd0, pf_r != pf_w, pfifo[pf_r]};
 				           if (pf_r != pf_w) pf_r <= pf_r + 6'd1;
 				       end
-				6'h34: mem_rdata_io <= {22'd0, ptx_busy, pfr == 3'd4, pf_secs};
+				6'h34: mem_rdata_io <= {21'd0, prts_s[2], ptx_busy, pfr == 3'd4, pf_secs};
 				default: mem_rdata_io <= 32'd0;
 			endcase
 			io_ack <= 1;

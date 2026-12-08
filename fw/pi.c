@@ -10,7 +10,7 @@
 // Starting it: the Pi's serial console (115200 baud, prompt "SUP> "), as
 // .pisend and the NextPi tools do: admin mode, mcdpi copied to /tmp in
 // base64 if it isn't there yet (it stays until the Pi is switched off), then
-// run; it answers "MCDPI7 3" and both sides go to 3 Mbit/s.
+// run; it answers "MCDPI8 3" and both sides go to 3 Mbit/s.
 //
 // GPL-3.0
 #include "lib.h"
@@ -23,6 +23,9 @@
 #define GATE     (1u << 16)
 #define RAW      (1u << 17)
 #define RESTART  (1u << 18)
+#define FLOW     (1u << 19)      // 0.37: a byte waits while the Pi's RTS (GPIO 17) isn't at GO
+#define GO       (1u << 20)
+#define RTS_PIN  (1u << 10)      // (read)
 #define DIV_CON  466u          // 115200
 // The Pi's "3 Mbit/s" is 3.000 on its PL011 UART but 2.841 on the mini UART
 // (250 MHz / 88), and "2 Mbit/s" 1.953 there: 5 % off is enough to spoil
@@ -97,7 +100,11 @@ static int next_pkt(int *len)
 	int n = pi_getb();
 	n |= pi_getb() << 8;
 	if (t == 'R') {
-		if (rd_len) { pace = pace ? (pace < 8 ? pace * 2 : 8) : 2; pace_ok = 0; st_lost++; }   // asked again: lost
+		if (rd_len) {                                // asked again: lost
+			st_lost++;
+			// (0.37: no pause with flow control: the Pi says when it's full)
+			if (!(div & FLOW)) { pace = pace ? (pace < 8 ? pace * 2 : 8) : 2; pace_ok = 0; }
+		}
 		rd_off = pi_get32(); rd_len = pi_get32();
 		return 0;
 	}
@@ -138,13 +145,16 @@ static int wait_pkt(int t, uint32_t ms)
 	return -1;
 }
 
+// (0.37: the answer is the protocol, then 1 if flow control is on)
+static uint8_t pi_fc;
 static int ping(uint32_t d)
 {
 	div = d;
 	PI_CTRL = d | RESTART;
 	for (int i = 0; i < 4; i++) {
 		pkt('P', 0, 0, 0, 0);
-		if (wait_pkt('p', 30) >= 0) { pi_getb(); return 1; }
+		int n = wait_pkt('p', 30);
+		if (n >= 0) { pi_getb(); pi_fc = n >= 2 ? pi_getb() : 0; skip(n - 2); return 1; }
 	}
 	return 0;
 }
@@ -161,7 +171,8 @@ static int link_ok(uint32_t d)
 		int got = 0;
 		for (int t = 0; t < 3 && !got; t++) {
 			pkt('P', pbuf, 256, 0, 0);
-			if (wait_pkt('p', 40) >= 0) { pi_getb(); got = 1; }
+			int n = wait_pkt('p', 40);
+			if (n >= 0) { skip(n); got = 1; }
 		}
 		if (!got) return 0;
 		uint8_t s0 = PI_CTRL & 0xFF;
@@ -171,8 +182,9 @@ static int link_ok(uint32_t d)
 		if ((uint8_t)(PI_CTRL & 0xFF) == s0) { PI_CTRL = d | RESTART; return 0; }
 		s_sent = PI_CTRL & 0xFF;
 		pkt('P', 0, 0, 0, 0);
-		if (wait_pkt('p', 30) < 0) return 0;
-		pi_getb();
+		int n = wait_pkt('p', 30);
+		if (n < 0) return 0;
+		skip(n);
 	}
 	return 1;
 }
@@ -212,7 +224,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to /tmp/mcdpi7, in base64 (one line at a
+// mcdpi.gz from the core's folder to /tmp/mcdpi8, in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -235,15 +247,25 @@ static int upload(void)
 		ok = wait_for("\n", 1000);
 	}
 	f_close(&f);
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi7 && chmod +x /tmp/mcdpi7; rm -f /tmp/m.gz\r");
+	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi8 && chmod +x /tmp/mcdpi8; rm -f /tmp/m.gz\r");
 	return ok && wait_for("SUP", 5000);
+}
+
+// 0.37: flow control.  The line is quiet now, the Pi's FIFO empty, so RTS
+// is at its "send" level: that level is GO, whichever way round the Pi has it.
+// (ping() and calibrate() set div without them, so a Pi that has none gets none)
+static void flow(void)
+{
+	delay_ms(5);
+	div |= FLOW | ((PI_CTRL & RTS_PIN) ? GO : 0);
+	PI_CTRL = div;
 }
 
 static int start(void)
 {
 	if (up && ping(div)) return 1;
 	up = 0;
-	if (calibrate(div3, sizeof(div3)) || calibrate(div2, sizeof(div2))) return up = 1;
+	if (calibrate(div3, sizeof(div3)) || calibrate(div2, sizeof(div2))) { if (pi_fc) flow(); return up = 1; }
 	int was = osd_visible();
 	if (!was) { osd_clear(); osd_show(1); }
 	note(" Waiting for the Pi...");
@@ -259,18 +281,19 @@ static int start(void)
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
 		// (the command's own echo has HA''VE and NE''ED split)
-		puts_("test -x /tmp/mcdpi7 && echo HA''VE || echo NE''ED\r");
+		puts_("test -x /tmp/mcdpi8 && echo HA''VE || echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
-		puts_("/tmp/mcdpi7\r");
+		puts_("/tmp/mcdpi8\r");
 		ok = 0;
-		if (wait_for("MCDPI7 ", 5000)) {
+		if (wait_for("MCDPI8 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
 			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));
+			if (ok && pi_fc) flow();
 		}
 	}
 	if (!ok) PI_CTRL = DIV_CON;

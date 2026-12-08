@@ -9,7 +9,7 @@
 // 2352-byte sectors, which the FPGA feeds straight to the CD controller.
 //
 // Core -> Pi:  5A cmd len(2) payload sum(2)   (sum: 16-bit sum of cmd..payload)
-//   'P'  ping                          -> 'p' [protocol]
+//   'P'  ping                          -> 'p' [protocol] [1: flow control on]
 //   'O'  open: u32 file size           -> 'T' toc, or 'E' [code]
 //   'S'  sector: u32 lba               -> one sector packet (D1/A1), always
 //   'F'  file data: u32 offset, bytes  (answers 'R')
@@ -39,7 +39,7 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     7           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     8           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
 #define NSLOT     10          // decoded hunks kept (0.29: 10, was 8)
 #define AHEAD     6           // hunks read ahead of the one playing (0.29: 6, about 0.6 s of audio)
@@ -362,10 +362,55 @@ static void job(int cmd, uint32_t a)
 	pthread_mutex_unlock(&mx);
 }
 
+// ------------------------------------------------------------ flow control (0.37)
+// The mini UART (the Pi Zero's serial console) has an 8-byte receive FIFO,
+// and at 2.8 Mbit/s Linux doesn't always empty it in time: bytes from the
+// core were lost (0.30-0.36's "lost").  Its auto-RTS de-asserts RTS (GPIO 17,
+// ALT5) when 4 bytes are waiting, and the FPGA, wired to GPIO 17, holds the
+// next byte until it is back.  Linux's driver doesn't do this for the mini
+// UART, so the registers are set here (root: NextPi's admin mode).
+static volatile uint32_t *gpio, *aux;
+static uint32_t fsel1_saved, cntl_saved;
+static int flow_on(void)
+{
+	uint32_t base = 0x20000000;                   // (the Pi Zero's; read from the device tree if it's there)
+	int fd = open("/proc/device-tree/soc/ranges", O_RDONLY);
+	if (fd >= 0) {
+		uint8_t r[8];
+		if (read(fd, r, 8) == 8) {
+			uint32_t b = (uint32_t)r[4] << 24 | r[5] << 16 | r[6] << 8 | r[7];
+			if (b) base = b;
+		}
+		close(fd);
+	}
+	fd = open("/dev/mem", O_RDWR | O_SYNC);
+	if (fd < 0) return 0;
+	void *g = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base + 0x200000);
+	void *a = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base + 0x215000);
+	close(fd);
+	if (g == MAP_FAILED || a == MAP_FAILED) return 0;
+	gpio = g; aux = a;
+	fsel1_saved = gpio[1];
+	cntl_saved = aux[0x60 / 4];
+	// AUX_MU_CNTL: bit 2 receive auto flow control (RTS), bits 5:4 = 3:
+	// de-assert RTS when the FIFO has 4 spaces left
+	aux[0x60 / 4] = (cntl_saved & ~0x7Cu) | 0x04 | 0x30;
+	// GPIO 17: ALT5 (RTS1)
+	gpio[1] = (fsel1_saved & ~(7u << 21)) | (2u << 21);
+	return 1;
+}
+static void flow_off(void)
+{
+	if (!gpio) return;
+	gpio[1] = (gpio[1] & ~(7u << 21)) | (fsel1_saved & (7u << 21));
+	aux[0x60 / 4] = cntl_saved;
+}
+
 // ------------------------------------------------------------ the console
 static void restore(void)
 {
 	if (tio_ok) { tcdrain(1); tcsetattr(0, TCSANOW, &tio_saved); }
+	flow_off();
 }
 static void on_sig(int s) { (void)s; restore(); _exit(0); }
 
@@ -408,8 +453,10 @@ int main(void)
 	struct termios f = t;
 	cfsetispeed(&f, B3000000); cfsetospeed(&f, B3000000);
 	{
+		// (0.37: then F if flow control is on, else N; it starts after the
+		// hello, at the new speed)
 		char hello[32];
-		int n = snprintf(hello, sizeof(hello), "\r\nMCDPI%d %d\r\n", PROTO, code);
+		int n = snprintf(hello, sizeof(hello), "\r\nMCDPI%d %d%c\r\n", PROTO, code, flow_on() ? 'F' : 'N');
 		tx_all((const uint8_t *)hello, (size_t)n);
 		tcdrain(1);
 		usleep(3000);
@@ -420,6 +467,8 @@ int main(void)
 		tcsetattr(0, TCSANOW, &f);
 	}
 	tcflush(0, TCIFLUSH);
+	// (again, in case the driver rewrote the control register with the speed)
+	if (aux) aux[0x60 / 4] = (aux[0x60 / 4] & ~0x7Cu) | 0x04 | 0x30;
 
 	for (int i = 0; i < NSLOT; i++) slot[i].hunk = -1;
 	last_rx = time(0);
@@ -467,7 +516,7 @@ int main(void)
 			int len = need - 5;
 			uint8_t *p = pk + 3;
 			switch (pk[0]) {
-			case 'P': { uint8_t v = PROTO; send_pkt('p', &v, 1); break; }
+			case 'P': { uint8_t v[2] = { PROTO, gpio != 0 }; send_pkt('p', v, 2); break; }   // (0.37: and flow control)
 			case 'O': if (len >= 4) job('O', get32(p)); break;
 			case 'S': if (len >= 4) job('S', get32(p)); break;
 			case 'Q': restore(); return 0;

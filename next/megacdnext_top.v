@@ -76,6 +76,7 @@ module megacdnext_top
 	// and 15 (RXD), accel_io[14] and [15] in the Next's own pin list
 	input         pi_rx_i,
 	output        pi_tx_o,
+	input         pi_rts_i,     // 0.37: GPIO 17, the Pi's RTS (accel_io[17])
 
 	// unused board signals held in a safe state
 	output        esp_tx_o,
@@ -170,6 +171,7 @@ megacdnext_core core
 	.uart_tx     (joyp7_o),
 	.pi_rx       (pi_rx_i),
 	.pi_tx       (pi_tx_o),
+	.pi_rts      (pi_rts_i),
 	.vid_r       (vid_r),
 	.vid_g       (vid_g),
 	.vid_b       (vid_b),

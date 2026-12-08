@@ -427,3 +427,9 @@ set_property PULLUP true [get_ports pi_rx_i]
 set_property PACKAGE_PIN M17 [get_ports pi_tx_o]
 set_property IOSTANDARD LVCMOS33 [get_ports pi_tx_o]
 set_property DRIVE 4 [get_ports pi_tx_o]
+# 0.37: the Pi's GPIO 17 (accel_io[17]), its mini UART's RTS when mcdpi
+# turns on flow control; pulled down, as the Pi's own pin is, when it isn't
+set_property PACKAGE_PIN M18 [get_ports pi_rts_i]
+set_property IOSTANDARD LVCMOS33 [get_ports pi_rts_i]
+set_property PULLDOWN true [get_ports pi_rts_i]
+set_false_path -from [get_ports pi_rts_i]
