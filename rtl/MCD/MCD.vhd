@@ -81,6 +81,7 @@ entity MCD is
 		CDC_DAT_WR		: in std_logic;
 		CDC_SC_WR		: in std_logic;
 		CDC_CDDA_WR		: in std_logic;
+		CDDA_DATA		: in std_logic_vector(15 downto 0);	-- NEXTMegaCD 0.44: CD audio's words on their own (from the SRAM ring)
 		CDDA_WR_READY	: out std_logic;
 		
 		PCM_SL			: out signed(15 downto 0);
@@ -446,7 +447,7 @@ begin
 		
 		PALSW			=> PALSW,
 		
-		CD_DI   		=> CDC_DATA,
+		CD_DI   		=> CDDA_DATA,
 		CD_WR   		=> CDC_CDDA_WR,
 		
 		FD_DI   		=> ASIC_FD_DAT,

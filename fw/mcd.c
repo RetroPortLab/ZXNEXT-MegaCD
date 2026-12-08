@@ -41,7 +41,7 @@ typedef struct {
 	uint8_t file;           // which FILE line of the .cue (0 the first)
 } track_t;
 
-#define MAX_TRACKS 68       // (0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
+#define MAX_TRACKS 65       // (0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
 static track_t trk[MAX_TRACKS + 1];
 static int ntrk;                 // toc.last
 static int32_t toc_end;
@@ -337,7 +337,11 @@ static void stat_pos(int32_t l, uint8_t type)
 
 static void command_exec(void)
 {
-	switch (comm[0]) {
+	uint8_t c = comm[0];
+	// drop buffered CD audio when the play position jumps or stops: STOP, PLAY, SEEK, PAUSE,
+	// FW/RW_SCAN, TRACK_MOVE, TRACK_PLAY, TRAY_OPEN
+	if (c < 16 && (0x2F5A >> c) & 1) CDDA_FLUSH = 1;
+	switch (c) {
 	case CMD_IDLE:
 		if (latency <= 3) {
 			stat[0] = status;

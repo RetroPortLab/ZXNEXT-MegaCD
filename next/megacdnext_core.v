@@ -130,7 +130,9 @@ wire [15:0] cdc_d;
 wire [39:0] cdd_comm, cdd_stat;
 wire        cdd_send, cdd_dm, cdd_rec;
 wire        mcd_rst_n;
-wire        cdda_ready;
+wire        cdda_ready;            // (0.44: the SRAM ring's room, see below)
+wire        mcd_cdda_ready;        // the MCD's own CD audio FIFO's
+wire        cr_flush;
 
 reg [2:0] btn_s1 = 0, btn_s2 = 0;
 always @(posedge clk_sys) begin btn_s1 <= ~buttons_n; btn_s2 <= btn_s1; end
@@ -185,7 +187,7 @@ host_soc #(
 	.tst_wdata    (tst_wdata),
 	.tst_rdata    (tst_rdata),
 	.ak_cs(), .ak_wr(), .ak_rd(), .ak_din(), .ak_dout(16'd0), .ak_status(7'd0),
-	.cdda_wr(), .cdda_din(), .cdda_flush(),
+	.cdda_wr(), .cdda_din(), .cdda_flush(cr_flush),
 	.joy_raw      ({ext_r[5], ext_l[5], ext_r[4:0], joy_r, ext_l[4:0], joy_l}),
 	.joy_mask     (kpad),
 	.video_cfg    (video_cfg),
@@ -485,6 +487,35 @@ wire        cdd_rec_m = cdd_rec, cdd_dm_m = cdd_dm, cdc_wr_m = cdc_wr;
 wire  [1:0] cdc_kind_m = cdc_kind;
 wire [15:0] cdc_d_m = cdc_d;
 `endif
+// ---- 0.44: CD audio through a ring in the SRAM
+// The MCD's CD audio FIFO holds 3.5 sectors (8 KB, all its block RAMs
+// allow); a .chd's sector late by more than that (~47 ms) was a skip.  So
+// CD audio words (CDC kind 2) go first into a ring of 16K words (~14
+// sectors, ~185 ms) in the SRAM, at the top of the cartridge's space (a
+// disc plays with no cartridge), and from it into the MCD's FIFO whenever
+// that has room for a sector.  The firmware's "room" is the ring's.  A
+// flush (the drive's stop, seek, play, pause...: fw/mcd.c) empties it, so
+// no old audio plays on; words keep their left / right order through it.
+localparam [20:0] W_CDDA = 21'h1FC000;
+reg  [15:0] ci_d [0:15];               // words in, waiting for the SRAM
+reg   [3:0] ci_wp = 0, ci_rp = 0;
+wire        ci_empty = ci_wp == ci_rp;
+reg         cdc_wr_d = 0;
+wire        cd_word = cdc_wr_m & !cdc_wr_d & (cdc_kind_m == 2'd2);
+reg         in_odd = 0, skip_r = 0;    // the in stream's word parity; drop a lone right word after a flush
+reg  [13:0] cr_wp = 0, cr_rp = 0;
+reg  [14:0] cr_cnt = 0;                // words in the ring
+reg         cw_req = 0;                // the arbiter: a word to write (ci), a pair to read
+reg         crd_req = 0;
+reg         crd_i = 0;                 // words of the pair asked for
+reg  [15:0] crd_l = 0, crd_r = 0;
+reg   [1:0] crd_n = 0;                 // words of the pair read
+reg   [2:0] co_st = 0;                 // out: 0 idle, 1 read pair, 2..5 strobe L / gap / R / gap
+reg  [15:0] cr_word = 0;               // to the MCD's CD audio (its own data port: rtl/MCD/MCD.vhd)
+reg         cr_strobe = 0;
+assign cdda_ready = (cr_cnt + 15'd16) <= (15'd16384 - 15'd1176);
+wire  [3:0] ci_n = ci_wp - ci_rp;
+
 MCD MCD
 (
 	.RST_N       (rst_n),
@@ -554,10 +585,11 @@ MCD MCD
 	.CDD_DM      (cdd_dm_m),
 
 	.CDC_DATA    (cdc_d_m),
+	.CDDA_DATA   (cr_word),
 	.CDC_DAT_WR  (cdc_wr_m & (cdc_kind_m == 2'd1 || cdc_kind_m == 2'd2)),
 	.CDC_SC_WR   (cdc_wr_m & (cdc_kind_m == 2'd3)),
-	.CDC_CDDA_WR (cdc_wr_m & (cdc_kind_m == 2'd2)),
-	.CDDA_WR_READY(cdda_ready),
+	.CDC_CDDA_WR (cr_strobe),
+	.CDDA_WR_READY(mcd_cdda_ready),
 
 	.PCM_SL      (MCD_PCM_SL),
 	.PCM_SR      (MCD_PCM_SR),
@@ -651,9 +683,9 @@ reg  [1:0] tst_s = 0;
 reg        tst_busy = 0;
 reg        rcart_dirty = 0;      // the backup RAM cartridge was written (cleared with the backup RAM's flag)
 
-localparam C_MD = 0, C_PRG = 1, C_W0 = 2, C_W1 = 3, C_PAW = 4, C_PAR = 5, C_PB = 6, C_HOST = 7;
+localparam C_MD = 0, C_PRG = 1, C_W0 = 2, C_W1 = 3, C_PAW = 4, C_PAR = 5, C_PB = 6, C_HOST = 7, C_CW = 8, C_CR = 9;
 localparam S_IDLE = 0, S_RD1 = 1, S_RD2 = 2, S_WR1 = 3, S_WR2 = 4, S_WR3 = 5;
-reg  [2:0] who = 0;
+reg  [3:0] who = 0;
 reg  [2:0] st = S_IDLE;
 reg        sel_hi = 0;
 reg [15:0] acc_tag = 0;
@@ -664,6 +696,24 @@ always @(posedge clk_sys) begin
 	if (brm_dirty_clr) rcart_dirty <= 0;
 	tst_s <= {tst_s[0], tst_req_t};
 	if (tst_s[1] ^ tst_s[0]) tst_busy <= 1;
+
+	// (0.44) the CD audio ring: words in
+	cdc_wr_d <= cdc_wr_m;
+	if (cd_word) begin
+		in_odd <= ~in_odd;
+		if (skip_r) skip_r <= 0;
+		else if (ci_n != 4'd15) begin ci_d[ci_wp] <= cdc_d_m; ci_wp <= ci_wp + 4'd1; end
+	end
+	// and out, a pair at a time, into the MCD's FIFO when it has a sector's room
+	cr_strobe <= 0;
+	case (co_st)
+	3'd0: if (cr_cnt >= 15'd2 && mcd_cdda_ready) begin crd_req <= 1; crd_i <= 0; crd_n <= 0; co_st <= 3'd1; end
+	3'd1: if (crd_n == 2'd2) begin cr_word <= crd_l; co_st <= 3'd2; end
+	3'd2: begin cr_strobe <= 1; co_st <= 3'd3; end
+	3'd3: begin cr_word <= crd_r; co_st <= 3'd4; end
+	3'd4: begin cr_strobe <= 1; co_st <= 3'd5; end
+	default: co_st <= 3'd0;
+	endcase
 
 	// the strobes' ends release their "taken"
 	if (!md_any)  md_taken  <= 0;
@@ -727,6 +777,22 @@ always @(posedge clk_sys) begin
 				st <= S_WR1;
 			end
 		end
+		else if (!ci_empty) begin
+			// (0.44) a CD audio word into the ring
+			who <= C_CW;
+			sram_a <= W_CDDA + {7'd0, cr_wp};
+			sram_dout <= ci_d[ci_rp]; sram_dout_en <= 1;
+			ci_rp <= ci_rp + 4'd1; cr_wp <= cr_wp + 14'd1; cr_cnt <= cr_cnt + 15'd1;
+			st <= S_WR1;
+		end
+		else if (crd_req) begin
+			// (0.44) a word of the pair going out
+			who <= C_CR;
+			sram_a <= W_CDDA + {7'd0, cr_rp}; sram_oe_n <= 0;
+			cr_rp <= cr_rp + 14'd1; cr_cnt <= cr_cnt - 15'd1;
+			crd_i <= 1; if (crd_i) crd_req <= 0;
+			st <= S_RD1;
+		end
 		else if (WR0_REQ && !wr0_ack && rst_n) begin
 			who <= C_W0;
 			sram_a <= W_WR0 + WR0_A;
@@ -757,6 +823,7 @@ always @(posedge clk_sys) begin
 			C_W1:   begin wr_q <= sram_din; wr1_ack <= 1; end
 			C_PB:   begin pcm_qb <= sel_hi ? sram_din[15:8] : sram_din[7:0]; pb_tag <= acc_tag; pb_valid <= 1; end
 			C_PAR:  begin pcm_qa <= sel_hi ? sram_din[15:8] : sram_din[7:0]; pa_tag <= acc_tag; pa_valid <= 1; pa_age <= 0; end
+			C_CR:   begin if (crd_n == 2'd0) crd_l <= sram_din; else crd_r <= sram_din; crd_n <= crd_n + 2'd1; end
 			default: begin tst_rdata <= sram_din; tst_busy <= 0; tst_ack_t <= tst_req_t; end
 		endcase
 	end
@@ -777,6 +844,13 @@ always @(posedge clk_sys) begin
 	default: st <= S_IDLE;
 	endcase
 	if (!rst_n) begin md_bsy <= 0; prg_bsy <= 0; pb_valid <= 0; pa_valid <= 0; pq_rp <= pq_wp; end
+	// (0.44) the ring emptied: the drive stopped, sought, paused... (or the
+	// console is held); a pair being read is dropped, one going out finishes
+	if (cr_flush || !rst_n) begin
+		cr_rp <= 0; cr_wp <= 0; cr_cnt <= 0; ci_rp <= 0; ci_wp <= 0;
+		skip_r <= in_odd ^ cd_word;            // (the next word a right one: dropped)
+		if (co_st == 3'd1) begin co_st <= 3'd0; crd_req <= 0; end
+	end
 end
 
 // ------------------------------------------------------------------ audio
