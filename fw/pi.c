@@ -45,19 +45,24 @@ static int32_t s_lba;
 static uint32_t s_t;
 
 // ------------------------------------------------------------ bytes
-// (0.25 to 0.30 paused after each byte when the Pi lost some: that cost CD
-// audio more than the losses did; 0.31 sends at full speed and answers a
-// loss at once instead)
+// A pause after each byte, found as it goes: the Pi's UART has a small FIFO
+// and at full speed Linux doesn't always empty it in time.  Each piece the Pi
+// asks for again doubles it (8 at most: CD audio needs ~120 KB/s of the
+// file); 16 KB without a loss makes it one less.  (0.31 had none: 429 pieces
+// lost in a song, where 0.30 lost 22; 0.32 has it back, with 0.31's quick
+// answer to a loss.)
+static uint32_t pace, pace_ok;
 static void put(uint8_t c)
 {
 	PI_DATA = c;                                     // (the write waits while one goes out)
+	for (volatile uint32_t i = 0; i < pace; i++) ;
 }
 // 0.30: a readout for the menu while a .chd plays: pieces of the file the
 // Pi asked for again, sectors that took over 25 ms, the longest
 static uint32_t st_lost, st_slow, st_max;
 void pi_stats(char *b, int n)
 {
-	snprintf_(b, n, "Pi: lost %u slow %u max %ums", (unsigned)st_lost, (unsigned)st_slow, (unsigned)st_max);
+	snprintf_(b, n, "Pi: lost %u slow %u max %ums p%u", (unsigned)st_lost, (unsigned)st_slow, (unsigned)st_max, (unsigned)pace);
 }
 static void puts_(const char *s) { while (*s) put((uint8_t)*s++); }
 
@@ -92,8 +97,7 @@ static int next_pkt(int *len)
 	int n = pi_getb();
 	n |= pi_getb() << 8;
 	if (t == 'R') {
-		if (rd_len) st_lost++;                       // asked again: lost (0.31: no pause after each byte any more:
-		                                             // it cost CD audio the ~120 KB/s of the file it needs)
+		if (rd_len) { pace = pace ? (pace < 8 ? pace * 2 : 8) : 2; pace_ok = 0; st_lost++; }   // asked again: lost
 		rd_off = pi_get32(); rd_len = pi_get32();
 		return 0;
 	}
@@ -113,6 +117,7 @@ static void serve(void)
 	if (f_lseek(pf, rd_off) != FR_OK || f_read(pf, pbuf, n, &n) != FR_OK || !n) { rd_len = 0; return; }
 	pkt('F', (const uint8_t *)&rd_off, 4, pbuf, n);
 	rd_off += n; rd_len -= n; served += n;
+	if ((pace_ok += n) >= 16384) { pace_ok = 0; if (pace) pace--; }
 	// 0.31: an empty piece at the end, so the Pi sees at once that the last
 	// one went missing (it had to wait for its timeout: 0.30's readout showed
 	// a sector 229 ms late for each lost piece)
@@ -281,7 +286,7 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 	pi_drop();
 	if (!start()) { *why = seen ? "The Pi didn't start mcdpi" : "No answer from the Pi"; return 0; }
 	served = 0;
-	st_lost = st_slow = st_max = 0;
+	pace = pace_ok = 0; st_lost = st_slow = st_max = 0;
 	pkt32('O', (uint32_t)f_size(f));
 	int n = wait_pkt('T', 3000);
 	if (n <= 0) {
