@@ -10,7 +10,7 @@
 // Starting it: the Pi's serial console (115200 baud, prompt "SUP> "), as
 // .pisend and the NextPi tools do: admin mode, mcdpi copied to /tmp in
 // base64 if it isn't there yet (it stays until the Pi is switched off), then
-// run; it answers "MCDPI5 3" and both sides go to 3 Mbit/s.
+// run; it answers "MCDPI6 3" and both sides go to 3 Mbit/s.
 //
 // GPL-3.0
 #include "lib.h"
@@ -45,22 +45,19 @@ static int32_t s_lba;
 static uint32_t s_t;
 
 // ------------------------------------------------------------ bytes
-// 0.25: a pause after each byte, found as it goes: the Pi's UART has a small
-// FIFO, and at full speed Linux doesn't always empty it in time, so a long
-// stream of the file's pieces loses bytes there.  Each piece the Pi has to
-// ask for again doubles the pause; 128 KB without one shortens it.
-static uint32_t pace, pace_ok;
-// 0.30: a readout for the menu while a .chd plays: pieces of the file the
-// Pi asked for again, sectors that took over 25 ms, the longest, the pause
-static uint32_t st_lost, st_slow, st_max;
-void pi_stats(char *b, int n)
-{
-	snprintf_(b, n, "Pi: lost %u slow %u max %ums p%u", (unsigned)st_lost, (unsigned)st_slow, (unsigned)st_max, (unsigned)pace);
-}
+// (0.25 to 0.30 paused after each byte when the Pi lost some: that cost CD
+// audio more than the losses did; 0.31 sends at full speed and answers a
+// loss at once instead)
 static void put(uint8_t c)
 {
 	PI_DATA = c;                                     // (the write waits while one goes out)
-	for (volatile uint32_t i = 0; i < pace; i++) ;
+}
+// 0.30: a readout for the menu while a .chd plays: pieces of the file the
+// Pi asked for again, sectors that took over 25 ms, the longest
+static uint32_t st_lost, st_slow, st_max;
+void pi_stats(char *b, int n)
+{
+	snprintf_(b, n, "Pi: lost %u slow %u max %ums", (unsigned)st_lost, (unsigned)st_slow, (unsigned)st_max);
 }
 static void puts_(const char *s) { while (*s) put((uint8_t)*s++); }
 
@@ -95,7 +92,8 @@ static int next_pkt(int *len)
 	int n = pi_getb();
 	n |= pi_getb() << 8;
 	if (t == 'R') {
-		if (rd_len) { pace = pace ? (pace < 8 ? pace * 2 : 8) : 2; pace_ok = 0; st_lost++; }       // asked again: lost (0.29: 8 at most: CD audio needs ~120 KB/s of the file)
+		if (rd_len) st_lost++;                       // asked again: lost (0.31: no pause after each byte any more:
+		                                             // it cost CD audio the ~120 KB/s of the file it needs)
 		rd_off = pi_get32(); rd_len = pi_get32();
 		return 0;
 	}
@@ -115,7 +113,10 @@ static void serve(void)
 	if (f_lseek(pf, rd_off) != FR_OK || f_read(pf, pbuf, n, &n) != FR_OK || !n) { rd_len = 0; return; }
 	pkt('F', (const uint8_t *)&rd_off, 4, pbuf, n);
 	rd_off += n; rd_len -= n; served += n;
-	if ((pace_ok += n) >= 16384) { pace_ok = 0; if (pace) pace--; }             // (0.29: one less each 16 KB)
+	// 0.31: an empty piece at the end, so the Pi sees at once that the last
+	// one went missing (it had to wait for its timeout: 0.30's readout showed
+	// a sector 229 ms late for each lost piece)
+	if (!rd_len) pkt('F', (const uint8_t *)&rd_off, 4, 0, 0);
 }
 
 // a packet of type t (or E); the Pi's reads answered meanwhile
@@ -151,9 +152,13 @@ static int link_ok(uint32_t d)
 	if (!ping(d)) return 0;
 	for (int k = 0; k < 2; k++) {
 		for (int i = 0; i < 256; i++) pbuf[i] = (i & 1) ? (uint8_t)(i * 37) : (k ? 0xFF : 0x00);
-		pkt('P', pbuf, 256, 0, 0);
-		if (wait_pkt('p', 40) < 0) return 0;
-		pi_getb();
+		// (0.31: three tries: the Pi loses a byte now and then at any speed)
+		int got = 0;
+		for (int t = 0; t < 3 && !got; t++) {
+			pkt('P', pbuf, 256, 0, 0);
+			if (wait_pkt('p', 40) >= 0) { pi_getb(); got = 1; }
+		}
+		if (!got) return 0;
 		uint8_t s0 = PI_CTRL & 0xFF;
 		pkt32('S', 0);
 		uint32_t t = millis();
@@ -202,7 +207,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to /tmp/mcdpi5, in base64 (one line at a
+// mcdpi.gz from the core's folder to /tmp/mcdpi6, in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -225,7 +230,7 @@ static int upload(void)
 		ok = wait_for("\n", 1000);
 	}
 	f_close(&f);
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi5 && chmod +x /tmp/mcdpi5; rm -f /tmp/m.gz\r");
+	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi6 && chmod +x /tmp/mcdpi6; rm -f /tmp/m.gz\r");
 	return ok && wait_for("SUP", 5000);
 }
 
@@ -249,15 +254,15 @@ static int start(void)
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
 		// (the command's own echo has HA''VE and NE''ED split)
-		puts_("test -x /tmp/mcdpi5 && echo HA''VE || echo NE''ED\r");
+		puts_("test -x /tmp/mcdpi6 && echo HA''VE || echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
-		puts_("/tmp/mcdpi5\r");
+		puts_("/tmp/mcdpi6\r");
 		ok = 0;
-		if (wait_for("MCDPI5 ", 5000)) {
+		if (wait_for("MCDPI6 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
 			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));
@@ -276,7 +281,7 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 	pi_drop();
 	if (!start()) { *why = seen ? "The Pi didn't start mcdpi" : "No answer from the Pi"; return 0; }
 	served = 0;
-	pace = 0; pace_ok = 0; st_lost = st_slow = st_max = 0;
+	st_lost = st_slow = st_max = 0;
 	pkt32('O', (uint32_t)f_size(f));
 	int n = wait_pkt('T', 3000);
 	if (n <= 0) {
@@ -296,7 +301,7 @@ void pi_service(void)
 	if (k) skip(n);                                // (pings' answers)
 	// (0.26: the file's pieces for up to 3 ms, not one a call: CD audio needs
 	// ~110 KB/s of the .chd)
-	for (uint32_t t = millis(); rd_len && millis() - t < 3; ) serve();
+	for (uint32_t t = millis(); rd_len && millis() - t < 4; ) serve();      // (0.31: 4 ms)
 	if (millis() - last_tx > 20000) pkt('P', 0, 0, 0, 0);   // (mcdpi gives the console back after a minute of silence)
 }
 
