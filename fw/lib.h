@@ -28,7 +28,7 @@ static inline int toupper(int c) { return (c >= 'a' && c <= 'z') ? c - 32 : c; }
 // (0.18: was 3 KB, the settings in the last 1 KB; the list is never needed
 // again after a save, so they share the start, and the 1 KB went to the BIOS
 // choice)
-extern uint8_t scratch[2048];
+extern uint8_t scratch[2352];
 
 // debug text out of the UART (joystick port pin 7): only in a firmware built
 // with "make EXTRA=-DUART_DEBUG", to keep the room for the menu's features

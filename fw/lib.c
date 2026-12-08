@@ -79,7 +79,7 @@ void strlcat_(char *d, const char *s, size_t n)
 	if (l < n) strlcpy_(d + l, s, n - l);
 }
 
-uint8_t scratch[2048] __attribute__((aligned(4)));
+uint8_t scratch[2352] __attribute__((aligned(4)));
 
 void delay_ms(uint32_t ms)
 {

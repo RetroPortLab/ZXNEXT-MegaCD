@@ -92,6 +92,8 @@ module host_soc #(
 	output reg        cdda_wr = 0,
 	output reg [15:0] cdda_din = 0,
 	output reg        cdda_flush = 0,
+	output reg        cdda_dmode = 0,  // (0.48) the ring holds a .chd's data sectors, let out one a grant
+	output reg        cdda_grant = 0,
 
 	// joystick buttons remapped to keys by the firmware: raw state in, mask out
 	input      [23:0] joy_raw,        // [21:11] right port, [10:0] left port (Minimig _joy bit order, 1 = pressed); [23:22] the pads' Mode buttons, right and left (0.20)
@@ -165,6 +167,7 @@ module host_soc #(
 	output reg        cdc_wr = 0,
 	output reg  [1:0] cdc_kind = 0,
 	output reg [15:0] cdc_d = 0,
+	output reg        cdc_sos = 0,     // (0.48) the word is a sector's first (always so for the firmware's)
 	input      [39:0] cdd_comm,
 	input             cdd_send,
 	input             mcd_rst_n,
@@ -485,7 +488,7 @@ always @(posedge clk) begin
 				if (!pf_half) pf_lo <= prx_sr;
 				else if (pi_gate) begin
 					cdc_d <= {prx_sr, pf_lo}; cdc_kind <= pf_audio ? 2'd2 : 2'd1;
-					cdc_wr <= 1; cdc_n <= 4'd8;
+					cdc_wr <= 1; cdc_n <= 4'd8; cdc_sos <= pf_n == 16'd2350;
 				end
 				pf_n <= pf_n - 16'd1;
 				if (pf_n == 16'd0) begin pfr <= 3'd0; pf_secs <= pf_secs + 8'd1; end
@@ -501,6 +504,7 @@ always @(posedge clk) begin
 	ak_rd     <= 0;
 	cdda_wr   <= 0;
 	cdda_flush <= 0;
+	cdda_grant <= 0;
 
 	// PS/2 receive into FIFOs
 	for (ch = 0; ch < 2; ch = ch + 1)
@@ -641,7 +645,7 @@ always @(posedge clk) begin
 				6'h26: brm_a <= mem_wdata[12:0];
 				// (0.14: the Mega CD drive's registers, missing until now: the
 				// drive never answered on the Next, so the BIOS hung)
-				6'h30: begin cdc_d <= mem_wdata[15:0]; cdc_kind <= mem_wdata[17:16]; cdc_wr <= 1; cdc_n <= 4'd8; end
+				6'h30: begin cdc_d <= mem_wdata[15:0]; cdc_kind <= mem_wdata[17:16]; cdc_wr <= 1; cdc_n <= 4'd8; cdc_sos <= 1; end
 				6'h31: begin stat_hi <= mem_wdata[7:0]; cdd_dm <= mem_wdata[8]; end
 				6'h32: begin cdd_stat <= {stat_hi, mem_wdata}; cdd_rec <= 1; rec_n <= 4'd8; end
 				6'h33: begin ptx_sr <= {1'b1, mem_wdata[7:0], 1'b0}; ptx_n <= 4'd10; ptx_c <= 16'd0; ptx_hold <= 1; ptx_hc <= 0; end
@@ -654,7 +658,7 @@ always @(posedge clk) begin
 				6'h13: ak_cs <= mem_wdata[3:0];
 				6'h14: begin ak_din <= mem_wdata[15:0]; ak_wr <= 1; end
 				6'h16: begin cdda_din <= mem_wdata[15:0]; cdda_wr <= 1; end
-				6'h17: cdda_flush <= 1;
+				6'h17: begin cdda_flush <= mem_wdata[0]; cdda_dmode <= mem_wdata[1]; cdda_grant <= mem_wdata[2]; end
 				default: ;
 			endcase
 			// host data writes ack when the transfer finishes; SPI writes ack at once

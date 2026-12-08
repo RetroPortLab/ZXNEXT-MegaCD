@@ -132,7 +132,7 @@ wire        cdd_send, cdd_dm, cdd_rec;
 wire        mcd_rst_n;
 wire        cdda_ready;            // (0.44: the SRAM ring's room, see below)
 wire        mcd_cdda_ready;        // the MCD's own CD audio FIFO's
-wire        cr_flush;
+wire        cr_flush, cr_dmode, cr_grant, cdc_sos;
 
 reg [2:0] btn_s1 = 0, btn_s2 = 0;
 always @(posedge clk_sys) begin btn_s1 <= ~buttons_n; btn_s2 <= btn_s1; end
@@ -187,7 +187,7 @@ host_soc #(
 	.tst_wdata    (tst_wdata),
 	.tst_rdata    (tst_rdata),
 	.ak_cs(), .ak_wr(), .ak_rd(), .ak_din(), .ak_dout(16'd0), .ak_status(7'd0),
-	.cdda_wr(), .cdda_din(), .cdda_flush(cr_flush),
+	.cdda_wr(), .cdda_din(), .cdda_flush(cr_flush), .cdda_dmode(cr_dmode), .cdda_grant(cr_grant),
 	.joy_raw      ({ext_r[5], ext_l[5], ext_r[4:0], joy_r, ext_l[4:0], joy_l}),
 	.joy_mask     (kpad),
 	.video_cfg    (video_cfg),
@@ -213,6 +213,7 @@ host_soc #(
 	.cdc_wr       (cdc_wr),
 	.cdc_kind     (cdc_kind),
 	.cdc_d        (cdc_d),
+	.cdc_sos      (cdc_sos),
 	.cdd_comm     (cdd_comm),
 	.cdd_send     (cdd_send),
 	.mcd_rst_n    (mcd_rst_n),
@@ -481,11 +482,19 @@ wire [39:0] cdd_stat_m = tb.h_stat;
 wire        cdd_rec_m = tb.h_rec, cdd_dm_m = tb.h_dm, cdc_wr_m = tb.h_cdc_wr;
 wire  [1:0] cdc_kind_m = tb.h_cdc_kind;
 wire [15:0] cdc_d_m = tb.h_cdc_d;
+wire        cdc_sos_m = 1'b1;
+`ifdef SIM_RINGTEST
+wire        cr_dmode_m = tb.h_dmode, cr_grant_m = tb.h_grant;
+`else
+wire        cr_dmode_m = cr_dmode, cr_grant_m = cr_grant;
+`endif
 `else
 wire [39:0] cdd_stat_m = cdd_stat;
 wire        cdd_rec_m = cdd_rec, cdd_dm_m = cdd_dm, cdc_wr_m = cdc_wr;
 wire  [1:0] cdc_kind_m = cdc_kind;
 wire [15:0] cdc_d_m = cdc_d;
+wire        cdc_sos_m = cdc_sos;
+wire        cr_dmode_m = cr_dmode, cr_grant_m = cr_grant;
 `endif
 // ---- 0.44: CD audio through a ring in the SRAM
 // The MCD's CD audio FIFO holds 3.5 sectors (8 KB, all its block RAMs
@@ -497,13 +506,20 @@ wire [15:0] cdc_d_m = cdc_d;
 // that has room for a sector.  The firmware's "room" is the ring's.  A
 // flush (the drive's stop, seek, play, pause...: fw/mcd.c) empties it, so
 // no old audio plays on; words keep their left / right order through it.
+// 0.48: a .chd's data sectors too (cr_dmode): they are asked for ahead and
+// wait here, and the drive's tick lets one sector out into the CD
+// controller (cr_grant), so one late from the Pi no longer holds up video
+// streamed from the disc.  After a flush, words are taken from a sector's
+// first (cdc_sos) on, so the ring holds whole sectors only.
 localparam [20:0] W_CDDA = 21'h1F0000;   // (0.46: 64K words, was 16K at 1FC000)
 reg  [15:0] ci_d [0:15];               // words in, waiting for the SRAM
 reg   [3:0] ci_wp = 0, ci_rp = 0;
 wire        ci_empty = ci_wp == ci_rp;
 reg         cdc_wr_d = 0;
-wire        cd_word = cdc_wr_m & !cdc_wr_d & (cdc_kind_m == 2'd2);
-reg         in_odd = 0, skip_r = 0;    // the in stream's word parity; drop a lone right word after a flush
+wire        cd_word = cdc_wr_m & !cdc_wr_d & (cdc_kind_m == 2'd2 || (cdc_kind_m == 2'd1 && cr_dmode_m));
+reg         wait_sos = 1;              // flushed: words dropped until a sector's first
+reg  [11:0] cr_cred = 0;               // (data) words granted, still to let out
+reg   [3:0] co_t = 0;
 reg  [15:0] cr_wp = 0, cr_rp = 0;
 reg  [16:0] cr_cnt = 0;                // words in the ring
 reg         cw_req = 0;                // the arbiter: a word to write (ci), a pair to read
@@ -511,7 +527,7 @@ reg         crd_req = 0;
 reg         crd_i = 0;                 // words of the pair asked for
 reg  [15:0] crd_l = 0, crd_r = 0;
 reg   [1:0] crd_n = 0;                 // words of the pair read
-reg   [2:0] co_st = 0;                 // out: 0 idle, 1 read pair, 2..5 strobe L / gap / R / gap
+reg   [2:0] co_st = 0;                 // out: 0 idle, 1 read pair, 2..5 strobe L / gap / R / gap (8 clocks each: the CD controller samples on its clock enable)
 reg  [15:0] cr_word = 0;               // to the MCD's CD audio (its own data port: rtl/MCD/MCD.vhd)
 reg         cr_strobe = 0;
 assign cdda_ready = (cr_cnt + 17'd16) <= (17'd65536 - 17'd1176);
@@ -585,11 +601,11 @@ MCD MCD
 	.CDD_REC     (cdd_rec_m),
 	.CDD_DM      (cdd_dm_m),
 
-	.CDC_DATA    (cdc_d_m),
+	.CDC_DATA    (cr_dmode_m ? cr_word : cdc_d_m),
 	.CDDA_DATA   (cr_word),
-	.CDC_DAT_WR  (cdc_wr_m & (cdc_kind_m == 2'd1 || cdc_kind_m == 2'd2)),
+	.CDC_DAT_WR  (cr_dmode_m ? cr_strobe : cdc_wr_m & (cdc_kind_m == 2'd1 || cdc_kind_m == 2'd2)),
 	.CDC_SC_WR   (cdc_wr_m & (cdc_kind_m == 2'd3)),
-	.CDC_CDDA_WR (cr_strobe),
+	.CDC_CDDA_WR (cr_strobe & !cr_dmode_m),
 	.CDDA_WR_READY(mcd_cdda_ready),
 
 	.PCM_SL      (MCD_PCM_SL),
@@ -700,20 +716,29 @@ always @(posedge clk_sys) begin
 
 	// (0.44) the CD audio ring: words in
 	cdc_wr_d <= cdc_wr_m;
-	if (cd_word) begin
-		in_odd <= ~in_odd;
-		if (skip_r) skip_r <= 0;
-		else if (ci_n != 4'd15) begin ci_d[ci_wp] <= cdc_d_m; ci_wp <= ci_wp + 4'd1; end
+	if (cd_word && (!wait_sos || cdc_sos_m)) begin
+		wait_sos <= 0;
+		if (ci_n != 4'd15) begin ci_d[ci_wp] <= cdc_d_m; ci_wp <= ci_wp + 4'd1; end
 	end
+	if (cr_grant_m) cr_cred <= cr_cred + 12'd1176;
 	// and out, a pair at a time, into the MCD's FIFO when it has a sector's room
 	cr_strobe <= 0;
 	case (co_st)
-	3'd0: if (cr_cnt >= 17'd2 && mcd_cdda_ready) begin crd_req <= 1; crd_i <= 0; crd_n <= 0; co_st <= 3'd1; end
-	3'd1: if (crd_n == 2'd2) begin cr_word <= crd_l; co_st <= 3'd2; end
-	3'd2: begin cr_strobe <= 1; co_st <= 3'd3; end
-	3'd3: begin cr_word <= crd_r; co_st <= 3'd4; end
-	3'd4: begin cr_strobe <= 1; co_st <= 3'd5; end
-	default: co_st <= 3'd0;
+	3'd0: if (cr_cnt >= 17'd2 && (cr_dmode_m ? cr_cred != 12'd0 : mcd_cdda_ready)) begin
+	          crd_req <= 1; crd_i <= 0; crd_n <= 0; co_st <= 3'd1;
+	          if (cr_dmode_m) cr_cred <= cr_cred - 12'd2 + (cr_grant_m ? 12'd1176 : 12'd0);
+	      end
+	3'd1: if (crd_n == 2'd2) begin cr_word <= crd_l; co_st <= 3'd2; co_t <= 0; end
+	default: begin
+		// 2 L high, 3 low, 4 R high, 5 low: 8 clocks each
+		co_t <= co_t + 4'd1;
+		cr_strobe <= !co_st[0] && !co_t[3];
+		if (co_t[3]) begin
+			co_t <= 0;
+			if (co_st == 3'd3) cr_word <= crd_r;
+			co_st <= co_st == 3'd5 ? 3'd0 : co_st + 3'd1;
+		end
+	end
 	endcase
 
 	// the strobes' ends release their "taken"
@@ -849,7 +874,7 @@ always @(posedge clk_sys) begin
 	// console is held); a pair being read is dropped, one going out finishes
 	if (cr_flush || !rst_n) begin
 		cr_rp <= 0; cr_wp <= 0; cr_cnt <= 0; ci_rp <= 0; ci_wp <= 0;
-		skip_r <= in_odd ^ cd_word;            // (the next word a right one: dropped)
+		wait_sos <= 1; cr_cred <= 0;
 		if (co_st == 3'd1) begin co_st <= 3'd0; crd_req <= 0; end
 	end
 end

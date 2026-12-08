@@ -41,7 +41,7 @@ typedef struct {
 	uint8_t file;           // which FILE line of the .cue (0 the first)
 } track_t;
 
-#define MAX_TRACKS 54       // (0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
+#define MAX_TRACKS 99       // (0.48: 99 again, the sector buffer shared; 0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
 static track_t trk[MAX_TRACKS + 1];
 static int ntrk;                 // toc.last
 static int32_t toc_end;
@@ -67,8 +67,15 @@ static uint8_t comm[10];
 static uint8_t has_command;
 static uint8_t cdda_room;
 static uint8_t late;               // 0.47: the tick's .chd sector wasn't in
+// 0.48: a .chd's data sectors asked for ahead into the core's ring (d_ask the
+// next to ask for, d_in those in it the drive hasn't reached), and let out
+// one a tick: 3 flush and data mode, 6 a sector out, 1 flush (audio mode)
+static uint8_t d_on, d_in;
+static int32_t d_ask;
+static void d_off(void) { CDDA_FLUSH = 1; d_on = 0; pi_drop(); }
+static void d_start(void) { d_off(); CDDA_FLUSH = 3; d_on = 1; d_in = 0; d_ask = lba; }
 
-static uint8_t secbuf[2352] __attribute__((aligned(4)));
+#define secbuf scratch      // (0.48: lib.c's, 2352 bytes: each use is over before main's next)
 
 static int abs_(int v) { return v < 0 ? -v : v; }
 static uint8_t bcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
@@ -321,7 +328,7 @@ void mcd_reset(void)
 	// give up on the drive.  update() turns it into NO_DISC 10 ticks later.)
 	status = CD_STAT_STOP;
 	audio_off = 0;
-	pi_drop();
+	d_off();
 	memset(stat, 0, sizeof(stat));
 	stat[9] = 0xF;
 }
@@ -341,7 +348,7 @@ static void command_exec(void)
 	uint8_t c = comm[0];
 	// drop buffered CD audio when the play position jumps or stops: STOP, PLAY, SEEK, PAUSE,
 	// FW/RW_SCAN, TRACK_MOVE, TRACK_PLAY, TRAY_OPEN
-	if (c < 16 && (0x2F5A >> c) & 1) CDDA_FLUSH = 1;
+	if (c < 16 && (0x2F5A >> c) & 1) d_off();
 	switch (c) {
 	case CMD_IDLE:
 		if (latency <= 3) {
@@ -536,15 +543,31 @@ static int chd_play(void)
 		send_zero(2352, KIND_CDDA);
 		return 1;
 	}
-	if (audio) is_data = 0;
-	return pi_sector(lba, !audio || cdda_room);
+	if (audio) {
+		if (d_on) d_off();
+		is_data = 0;
+		return pi_sector(lba, cdda_room);
+	}
+	if (!d_on) d_start();
+	if (!d_in) return 0;
+	CDDA_FLUSH = 6; d_in--;
+	return 1;
+}
+
+// (0.48) the data sectors ahead: the next asked for as each comes in
+static void d_fill(void)
+{
+	for (int k = 0; k < 2; k++) {
+		if (!pi_sector(d_ask, cdda_room && d_in < 40 && d_ask < trk[idx].end)) return;
+		d_in++; d_ask++;
+	}
 }
 
 // ask for the next sector now, so it is there by the next tick (audio only
 // when its buffer has room for it: it goes in as it comes)
 static void chd_ahead(void)
 {
-	if (status != CD_STAT_PLAY || idx >= ntrk) return;
+	if (status != CD_STAT_PLAY || idx >= ntrk || d_on) return;
 	int audio = !trk[idx].type;
 	if (audio && (lba < trk[idx].start || !cdda_room)) return;
 	pi_sector(lba, 1);
@@ -552,7 +575,7 @@ static void chd_ahead(void)
 
 static void update(void)
 {
-	if (is_chd && status != CD_STAT_PLAY) pi_drop();
+	if (is_chd && status != CD_STAT_PLAY) d_off();
 	if (status == CD_STAT_STOP || status == 0x0E || status == CD_STAT_OPEN) {
 		if (latency > 0) { latency--; return; }
 		if (!loaded) status = CD_STAT_NO_DISC;
@@ -562,6 +585,8 @@ static void update(void)
 		status = CD_STAT_PAUSE;
 	}
 	else if (status == CD_STAT_PLAY) {
+		// (0.48: a .chd's data asked for ahead from the seek's start)
+		if (is_chd && !d_on && idx < ntrk && trk[idx].type) d_start();
 		if (latency > 0) { latency--; return; }
 		if (idx >= ntrk) { status = CD_STAT_END; return; }
 		if (is_chd) { if (!chd_play()) { late = 1; return; } }
@@ -607,7 +632,7 @@ void mcd_poll(void)
 	static uint8_t adj;
 	uint32_t in = CDD_IN;
 	cdda_room = (in >> 29) & 1;
-	if (is_chd) pi_service();
+	if (is_chd) { pi_service(); if (d_on) d_fill(); }
 	if (in & (3u << 30)) {
 		uint32_t lo = CDD_CMD;
 		if (in & (1u << 30)) {
@@ -631,7 +656,8 @@ void mcd_poll(void)
 	int chd_play = is_chd && status == CD_STAT_PLAY && latency == 0;
 	if (chd_play) {
 		int st = pi_state();
-		if (st == 1 && (late || !is_data)) next = now;
+		if (d_on) { if (late && d_in) next = now; }
+		else if (st == 1 && (late || !is_data)) next = now;
 		else if (!is_data && st == 2 && cdda_room) next = now;
 	}
 	if ((int32_t)(now - next) < 0) return;
