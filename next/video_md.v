@@ -7,15 +7,16 @@
 // the line's pixels go into a 4-line buffer, 12-bit colour (the VDP's 4
 // bits a channel: 9-bit colour with shadow and highlight).
 //
-// 720p: clk_vid = 74.250 MHz, master clock x 1573/1140 (clocks_md.v), so a
-// console line lasts exactly three 1573-clock output lines; each console
-// line is shown three times, 1024 pixels wide (896 at 4:3) in the middle of
-// 1280.  480p: 27.000 MHz (master clock x 143/285), so a console line is
+// 720p: clk_vid = 74.250 MHz, master clock x 1573/1140 (clocks_md.v), in
+// CEA-861 720p's 750-line frame (0.35; 0.34 sent 786 lines of 1573 clocks,
+// three to a console line, which a KOORUI monitor would not show): each
+// console line is shown on 2.86 output lines (two or three), 1024 pixels
+// wide (896 at 4:3) in the middle of 1280.  480p: 27.000 MHz (master clock x 143/285), so a console line is
 // exactly two 858-clock lines; each is shown twice, 704 pixels wide.  H32
 // and H40 fill the same width, as on a television.
 //
 // The output frame is re-aligned to the console's once a frame (a 262-line
-// NTSC frame: 524 / 786 output lines; 313 PAL lines: 626 / 939).
+// NTSC frame: 524 output lines at 480p; 313 PAL lines: 626; 720p: 750).
 //
 // GPL-3.0
 
@@ -138,13 +139,25 @@ always @(posedge clk_sys) begin
 end
 
 // ------------------------------------------------------------------ output timing (clk_vid)
-// (SNESNext 0.16's scheme.)  Every line has one length, 858 clocks at 480p
-// (exactly half a console line: clocks_md.v) or 1573 at 720p (a third), and
-// a frame has 2 (480p) or 3 (720p) output lines per console line.  The line
-// count of the coming frame is the last one of the same field, so the frame
-// lock normally finds the counters already right and moves nothing.  A
-// frame that is not whole lines (an interlaced one: 262.5) has its
-// difference (adj) in one line in the vertical blanking, ADJ_LINE.
+// 480p (SNESNext 0.16's scheme): every line is 858 clocks (exactly half a
+// console line: clocks_md.v) and a frame has 2 output lines per console line.
+// The line count of the coming frame is the last one of the same field, so
+// the frame lock normally finds the counters already right and moves
+// nothing.  A frame that is not whole lines (an interlaced one: 262.5) has
+// its difference (adj) in one line in the vertical blanking, ADJ_LINE.
+//
+// 720p (0.35): CEA-861 720p's own frame, for monitors that take nothing
+// else (a KOORUI refused 0.34's 1573 x 786): 750 lines, the picture 720,
+// vsync at 725-730, hsync 110 clocks after the picture (CEA's 720p60; 440
+// for PAL frames, CEA's 720p50).  The frame stays locked to the console's,
+// so a line is the console frame's length / 750: 1648.5 clocks for NTSC
+// (60.05 Hz; CEA's 1650 at 60.00) and 1969.4 for PAL (50.27 Hz; CEA's 1980
+// at 50.00).  The clocks are shared out evenly: each line is lq or lq + 1
+// (line_q, line_r), no long or short line anywhere.  750 lines are not a
+// whole multiple of the console's 262 / 313, so a console line is shown on
+// 750/262 = 2.86 output lines (2.40 PAL): two or three, from a running sum
+// (sq, sacc), with no frame buffer; the 4-line buffer stays 1 to 3 lines
+// ahead of the output all frame.
 reg        m720 = 0;
 reg  [1:0] m720_s = 0;
 wire [10:0] H_ACT = m720 ? 11'd1280 : 11'd720;
@@ -153,9 +166,10 @@ wire [10:0] H_ACT = m720 ? 11'd1280 : 11'd720;
 // lines (288 console lines), 858-clock lines (CEA's 864, 0.7 % off: the
 // console's line is two of them), syncs at CEA's places.
 reg         m576 = 0;
-wire [10:0] H_SS  = m720 ? 11'd1328 : m576 ? 11'd732 : 11'd736;
-wire [10:0] H_SE  = m720 ? 11'd1368 : m576 ? 11'd796 : 11'd798;
-wire [10:0] H_TOT = m720 ? 11'd1573 : 11'd858;
+reg         pal720 = 0;               // 720p of a PAL frame: 720p50's hsync place
+wire [10:0] H_SS  = m720 ? (pal720 ? 11'd1720 : 11'd1390) : m576 ? 11'd732 : 11'd736;
+wire [10:0] H_SE  = m720 ? (pal720 ? 11'd1760 : 11'd1430) : m576 ? 11'd796 : 11'd798;
+wire [10:0] H_TOT = m720 ? 11'd1650 : 11'd858;   // (720p: until the first lock)
 wire [9:0]  V_ACT = m720 ? 10'd720  : m576 ? 10'd576 : 10'd480;
 wire [9:0]  V_SS  = m720 ? 10'd725  : m576 ? 10'd581 : 10'd489;
 wire [9:0]  V_SE  = m720 ? 10'd730  : m576 ? 10'd586 : 10'd495;
@@ -168,11 +182,29 @@ reg  [9:0] n_cur = 10'd262;           // console lines in the coming frame
 // (v_tot follows the mode at once: with no game running there is no lock to
 // set it, and a 480p count at 720p never reaches the picture's end or the
 // vsync: 0.12's first build showed no picture in 720p before a game ran)
-wire [9:0] v_tot = m720 ? n_cur + {n_cur[8:0], 1'b0} : {n_cur[8:0], 1'b0};
+wire [9:0] v_tot = m720 ? 10'd750 : {n_cur[8:0], 1'b0};
 reg  [2:0] sync_s = 0;
 reg [10:0] m_out = 0;
 reg [10:0] h_len = 11'd858;           // this line
 reg signed [7:0] adj = 0;             // clocks added to the frame (see above)
+// 720p: the lines after a lock are line_q clocks, the first line_r of them
+// one more; j counts the lines since the lock (0: the one it fell in)
+reg [10:0] line_q = 11'd1650;
+reg  [9:0] line_r = 0;
+reg  [9:0] jl = 10'd1023;
+reg [10:0] len0 = 11'd1650;           // the length of line 0 (the lock's)
+// 720p: the console line shown (sq, signed) and the running sum (sacc /
+// 750 of a console line), set the line after each lock
+reg  [9:0] sq = 10'h200;
+reg  [9:0] sacc = 0;
+reg        s_ok = 0, s_last = 0;
+// second division: (frame - line 0) / 749 for line_q, line_r
+reg  [4:0] d2_step = 0;
+reg        d2_run = 0;
+reg [20:0] d2_num = 0;
+reg [10:0] d2_rem = 0;
+reg [20:0] d2_q = 0;
+wire [12:0] d2_try = {1'b0, d2_rem, d2_num[20]} - 13'd749;
 
 // per field: the last frame's master clocks and lines
 reg [20:0] tf [0:1];
@@ -212,7 +244,23 @@ wire [9:0] top    = m576  ? (bd_s ? (v224_s ? 10'd0 : -10'd3) : (v224_s ? 10'd32
                   : !bd_s ? (v224_s ? 10'd8 : 10'd0)
                   : pal_s ? (v224_s ? -10'd24 : -10'd27)
                   :         (v224_s ? -10'd2  : -10'd10);
-wire [9:0] k      = m720 ? 10'd3 : 10'd2;
+wire [9:0] k      = 10'd2;
+// 720p: lines shown (picture or border), the middle on output line 360
+function [9:0] v_lock720(input pal, input bd, input v224);
+	case ({pal, bd, v224})
+	3'b001: v_lock720 = 10'd35;    // NTSC 224: middle line 112
+	3'b000: v_lock720 = 10'd12;    // NTSC 240: 120
+	3'b011: v_lock720 = 10'd8;     // NTSC border 243: 121.5
+	3'b010: v_lock720 = 10'd735;   // NTSC border 259: 129.5
+	3'b101: v_lock720 = 10'd88;    // PAL 224: 112
+	3'b100: v_lock720 = 10'd68;    // PAL 240: 120
+	3'b111: v_lock720 = 10'd11;    // PAL border 288: 144
+	default: v_lock720 = 10'd4;    // PAL border 294: 147
+	endcase
+endfunction
+wire [9:0] p_all  = !bd_s ? (v224_s ? 10'd224 : 10'd240)
+                  : pal_s ? (v224_s ? 10'd288 : 10'd294)
+                  :         (v224_s ? 10'd243 : 10'd259);
 
 always @(posedge clk_vid) begin
 	m720_s   <= {m720_s[0], mode720};
@@ -235,19 +283,55 @@ always @(posedge clk_vid) begin
 			d = q[21:0] - {1'b0, t_nom};
 			// (a frame within 60 clocks of whole lines; else nothing, and
 			// the lock puts it right)
-			if (q[32:22] == 0 && ($signed(d) < 22'sd60) && ($signed(d) > -22'sd60)) adj <= d[7:0];
+			if (m720) begin
+				// 720p: no adj; lines 1..749 share out the frame less line 0
+				adj <= 0;
+				if (q[32:21] == 0) begin d2_num <= q[20:0] - {10'd0, len0}; d2_rem <= 0; d2_q <= 0; d2_step <= 0; d2_run <= 1; end
+				else carry <= 0;
+			end
+			else if (q[32:22] == 0 && ($signed(d) < 22'sd60) && ($signed(d) > -22'sd60)) adj <= d[7:0];
 			else begin adj <= 0; carry <= 0; end
 			dv_step  <= 0;
 			dv_phase <= 0;
 		end
 	end
 
+	// the second division (720p): 21 steps
+	if (d2_run) begin
+		if (!d2_try[12]) begin d2_rem <= d2_try[10:0]; d2_q <= {d2_q[19:0], 1'b1}; end
+		else begin d2_rem <= {d2_rem[9:0], d2_num[20]}; d2_q <= {d2_q[19:0], 1'b0}; end
+		d2_num  <= {d2_num[19:0], 1'b0};
+		d2_step <= d2_step + 1'd1;
+		if (d2_step == 5'd20) begin : d2_done
+			reg [20:0] q2;
+			reg [10:0] r2;
+			q2 = d2_try[12] ? {d2_q[19:0], 1'b0} : {d2_q[19:0], 1'b1};
+			r2 = d2_try[12] ? {d2_rem[9:0], d2_num[20]} : d2_try[10:0];
+			// (a line of 1500 to 2100 clocks: 720p50 to 720p60 and a bit;
+			// anything else is no console frame, and CEA's 1650 stays)
+			if (q2 >= 21'd1500 && q2 <= 21'd2100) begin line_q <= q2[10:0]; line_r <= r2[9:0]; end
+			else begin line_q <= 11'd1650; line_r <= 0; carry <= 0; end
+			d2_run <= 0;
+		end
+	end
+
 	if (h == h_len - 1'd1) begin : line_end
-		reg [9:0] nl;
+		reg [9:0] nl, jn;
+		reg [10:0] sa, s0;
 		nl = (v >= v_tot - 1'd1) ? 10'd0 : v + 1'd1;
+		jn = (jl == 10'd1023) ? jl : jl + 1'd1;
 		h <= 0;
 		v <= nl;
-		h_len <= (nl == ADJ_LINE) ? H_TOT + {{3{adj[7]}}, adj} : H_TOT;
+		jl <= jn;
+		if (m720) h_len <= (jn != 0 && jn <= line_r) ? line_q + 1'd1 : line_q;
+		else h_len <= (nl == ADJ_LINE) ? H_TOT + {{3{adj[7]}}, adj} : H_TOT;
+		// the console line on the next output line: 3 lines after the lock
+		// it reaches the frame's line 0, n_cur / 750 a line
+		sa = {1'b0, sacc} + {1'b0, n_cur};
+		s0 = 11'd1500 - {1'b0, n_cur} - {n_cur, 1'b0};
+		if (jn == 10'd1) begin sq <= -10'd2; sacc <= s0[9:0]; s_ok <= 1; end
+		else if (sa >= 11'd750) begin sacc <= sa[9:0] - 10'd750; if (sq != 10'h1FF) sq <= sq + 1'd1; end
+		else sacc <= sa[9:0];
 	end
 	else h <= h + 1'd1;
 	if (h == h_len - 1'd1) m_out <= m_out + 1'd1;
@@ -260,6 +344,7 @@ always @(posedge clk_vid) begin
 		tf[fld_prev] <= f_prev; tn[fld_prev] <= n_prev;
 		tvalid[fld_prev] <= 1'b1;
 		dbg_lock_v <= v; dbg_out_lines <= m_out; m_out <= 0;
+		jl <= 0; len0 <= h_len;
 		// normally v and h are already right here; only a change of frame
 		// length (or the start) moves them (v: the next clock)
 		if (h > 11'd7 || h < 11'd1) h <= 11'd4;
@@ -277,8 +362,14 @@ always @(posedge clk_vid) begin
 			if (!(n > 10'd250 && n < 10'd330)) n = 10'd262;   // no sensible frame (or interlace's 525 as one)
 			vt = m720 ? n + {n[8:0], 1'b0} : {n[8:0], 1'b0};
 			n_cur <= n;
-			lr = {1'b0, vt} - {1'b0, k} + (m720 ? {top[9], top} + {top, 1'b0} : {top, 1'b0}) - 11'd2;
-			v  <= (lr >= {1'b0, vt}) ? lr[9:0] - vt : lr[9:0];
+			pal720 <= n > 10'd290;
+			lr = {1'b0, vt} - {1'b0, k} + {top, 1'b0} - 11'd2;
+			// 720p: the line the lock falls in puts the middle of the
+			// picture on line 360 (the console line it shows comes 4 + c x
+			// 750/n lines after the lock, c the middle one; table: 356 less
+			// that, mod 750)
+			if (m720) v <= v_lock720(n > 10'd290, bd_s, v224_s);
+			else v <= (lr >= {1'b0, vt}) ? lr[9:0] - vt : lr[9:0];
 			dv_num  <= {12'd0, f} * NUM + carry;
 			dv_den  <= {22'd0, DEN};
 			dv_rem  <= 0; dv_q <= 0; dv_step <= 0;
@@ -302,8 +393,9 @@ always @(posedge clk_vid) begin
 		else v_ok <= 0;                   // the frame lock jumped: blank until line 0
 	end
 end
-wire [10:0] src_s = {1'b0, vq} - {top[9], top};          // signed: < 0 above the picture
-wire        src_in = !src_s[10] && (bd_s ? vq < (m576 ? 10'd288 : 10'd240) : src_s[9:0] < (v224_s ? 10'd224 : 10'd240));
+wire [10:0] src_s = m720 ? {sq[9], sq} : {1'b0, vq} - {top[9], top};   // signed: < 0 above the picture
+wire        src_in = m720 ? (!sq[9] && sq < p_all)
+                   : !src_s[10] && (bd_s ? vq < (m576 ? 10'd288 : 10'd240) : src_s[9:0] < (v224_s ? 10'd224 : 10'd240));
 wire  [1:0] src_line = src_s[1:0];
 
 // the pixel: a step of NX/DENX source pixels per output pixel from x = X0,
@@ -409,11 +501,11 @@ always @(posedge clk_vid) begin
 	smp_d <= sample;
 	if (sample != smp_d) pprev <= pix12;   // the source pixel before this one
 	de0  <= (h < H_ACT) && (v < V_ACT);
-	pic0 <= in_x && src_in && v_ok;
+	pic0 <= in_x && src_in && (m720 ? s_ok : v_ok);
 	hs0  <= (h >= H_SS) && (h < H_SE);
 	// (CEA-861: the vsync edges coincide with an hsync's leading edge)
 	if (h == H_SS) vs0 <= (v >= V_SS) && (v < V_SE);
-	odd0 <= m720 ? (vr == 2'd2) : vr[0];
+	odd0 <= m720 ? ({1'b0, sacc} + {1'b0, n_cur} >= 11'd750) : vr[0];   // the console line's last
 end
 
 // 4 bits to 8, then scanlines on the last line of each group
@@ -574,7 +666,7 @@ wire [9:0] tmds0, tmds1, tmds2;
 hdmi_tx #(.VIDEO_RATE(74.25E6), .VIDEO_RATE_HZ(74250000), .AUDIO_RATE(48000), .VIC(2)) tx
 (
 	.clk     (clk_vid),
-	.vic     (m720 ? 7'd4 : m576 ? 7'd17 : 7'd2),
+	.vic     (m720 ? (pal720 ? 7'd19 : 7'd4) : m576 ? 7'd17 : 7'd2),
 	.reset   (rst_pix[3]),
 	.rgb_in  (h_rgb),
 	.de_in   (h_de),

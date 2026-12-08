@@ -11,7 +11,7 @@ Port Lab).
 
 > **New in 0.20:** `.chd` discs, decoded by the Next's Raspberry Pi accelerator. The `.chd` stays on the Next's SD card; see [CHD discs](#chd-discs).
 
-> **Status: 0.34, the first builds.** Everything is written, but it has not
+> **Status: 0.35, the first builds.** Everything is written, but it has not
 > been built or run on a Next yet. The big question is whether the whole
 > Mega CD fits the KS3's FPGA (an XC7A35T, which SNESNext already fills to
 > 97 %): two 68000s, the Mega Drive's VDP and sound, and the Mega CD's gate
@@ -115,7 +115,7 @@ Port Lab).
 | Aspect ratio | At 720p: 4:3, or wider. 480p is always 4:3 |
 | Scanlines | Off, 25 %, 50 % or 75 % |
 | HDMI audio | On, or off to send plain DVI |
-| HDMI video | 720p (the default on a new install; the VGA connector is off at 720p), 480p, or 480p with PAL games at 720 x 576p 50 Hz (0.34) |
+| HDMI video | 720p (the default on a new install; the VGA connector is off at 720p; standard 750-line 720p60 from 0.35, 720p50 for PAL games), 480p, or 480p with PAL games at 720 x 576p 50 Hz (0.34) |
 | VGA | As the Next is set up, 31 kHz, or 15 kHz RGB |
 | Start last disc | Starts the last disc at power-on |
 | Exit menu | Back to the game |
@@ -193,10 +193,10 @@ MiSTer keeps in block RAM, are in the KS3's SRAM here.
 
 ## Building from source
 
-Double-click `build_all_0.34.bat` (Vivado 2020.2 or newer, the free edition).
+Double-click `build_all_0.35.bat` (Vivado 2020.2 or newer, the free edition).
 It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 (a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
-`release\NEXTMegaCD_0.34.zip`.
+`release\NEXTMegaCD_0.35.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
 need clang and ld.lld: `make -C fw`. The Pi's program (`pi/`) comes
@@ -212,8 +212,11 @@ zig (`pip install ziglang`): `make -C pi`.
 - `next/megacdnext_core.v` joins them: one SRAM controller for the BIOS,
   PRG-RAM, word RAM, PCM RAM and work RAM; the backup RAM; the pads.
 - `next/clocks_md.v`: the master clock is 53.811 MHz, 0.22 % above a real
-  NTSC console's, so that a console line is exactly two 480p lines or three
-  720p lines and the picture needs no frame buffer (`next/video_md.v`).
+  NTSC console's, so that a console line is exactly two 480p lines and the
+  picture needs no frame buffer (`next/video_md.v`). 720p (0.35) is CEA-861's
+  750-line frame, locked to the console's: lines of 1648 / 1649 clocks
+  (60.05 Hz; PAL games 1969 / 1970, 50.27 Hz, sent as 720p50), each console
+  line shown on two or three output lines (2.86 on average).
 - `fw/` is the control CPU's firmware. `fw/mcd.c` plays the CD drive the way
   MiSTer's ARM side does (Main_MiSTer's `megacdd.cpp`): it answers the drive
   commands, reads sectors from the `.bin` files and feeds the CD controller.
