@@ -71,8 +71,12 @@ static uint8_t late;               // 0.47: the tick's .chd sector wasn't in
 // next to ask for, d_in those in it the drive hasn't reached), and let out
 // one a tick: 3 flush and data mode, 6 a sector out, 1 flush (audio mode)
 static uint8_t d_on, d_in;
+// 0.50: the menu's readout: data ticks that waited, the CD audio ring run
+// dry, its lowest (sectors, once it had filled), the word RAMs' longest wait
+static uint32_t m_late, m_dry;
+static uint8_t m_rmin = 99, m_full, m_isdry, m_wmax;
 static int32_t d_ask;
-static void d_off(void) { CDDA_FLUSH = 1; d_on = 0; pi_drop(); }
+static void d_off(void) { CDDA_FLUSH = 1; d_on = 0; m_full = 0; pi_drop(); }
 static void d_start(void) { d_off(); CDDA_FLUSH = 3; d_on = 1; d_in = 0; d_ask = lba; }
 
 #define secbuf scratch      // (0.48: lib.c's, 2352 bytes: each use is over before main's next)
@@ -250,6 +254,7 @@ static int load_cue(const char **why)
 
 int mcd_load(const char *cue, const char **why)
 {
+	m_late = m_dry = 0; m_rmin = 99; m_wmax = 0;
 	char *p = pathbuf;
 	UINT n;
 	mcd_unload();
@@ -549,7 +554,7 @@ static int chd_play(void)
 		return pi_sector(lba, cdda_room);
 	}
 	if (!d_on) d_start();
-	if (!d_in) return 0;
+	if (!d_in) { m_late++; return 0; }
 	CDDA_FLUSH = 6; d_in--;
 	return 1;
 }
@@ -623,6 +628,29 @@ static void update(void)
 	}
 }
 
+void mcd_stats(char *b, int n)
+{
+	pi_stats(b, n);
+	int l = strlen(b);
+	snprintf_(b + l, n - l, " T%u U%u R%u W%u", (unsigned)m_late, (unsigned)m_dry, (unsigned)m_rmin, (unsigned)m_wmax);
+}
+
+// (0.50) the readout's ring and SRAM figures, each poll
+static void stats_poll(void)
+{
+	uint32_t r = RING_STAT;
+	uint8_t w = r >> 24;
+	if (w > m_wmax) m_wmax = w;
+	if (!is_chd || d_on || is_data || status != CD_STAT_PLAY || latency) return;
+	uint32_t secs = (r & 0x1FFFF) / 1176;
+	if (secs >= 20) m_full = 1;
+	if (!m_full) return;
+	if (secs < m_rmin) m_rmin = secs;
+	if (!(r & 0x1FFFF)) { if (!m_isdry) m_dry++; m_isdry = 1; }
+	else m_isdry = 0;
+}
+
+
 // Main_MiSTer's mcd_poll: the command at once, its status (and a sector) on
 // the next tick; ticks every 13 or 14 ms (75 a second), every 10 ms while
 // CD audio plays so its buffer stays full
@@ -632,7 +660,7 @@ void mcd_poll(void)
 	static uint8_t adj;
 	uint32_t in = CDD_IN;
 	cdda_room = (in >> 29) & 1;
-	if (is_chd) { pi_service(); if (d_on) d_fill(); }
+	if (is_chd) { pi_service(); if (d_on) d_fill(); stats_poll(); }
 	if (in & (3u << 30)) {
 		uint32_t lo = CDD_CMD;
 		if (in & (1u << 30)) {

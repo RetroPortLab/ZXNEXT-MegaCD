@@ -133,6 +133,9 @@ wire        mcd_rst_n;
 wire        cdda_ready;            // (0.44: the SRAM ring's room, see below)
 wire        mcd_cdda_ready;        // the MCD's own CD audio FIFO's
 wire        cr_flush, cr_dmode, cr_grant, cdc_sos;
+wire        ring_rd;
+wire [31:0] ring_stat;
+reg   [7:0] w_max = 0, w0_c = 0, w1_c = 0;   // (0.50) the word RAMs' longest wait for the SRAM, clocks (cleared when read)
 
 reg [2:0] btn_s1 = 0, btn_s2 = 0;
 always @(posedge clk_sys) begin btn_s1 <= ~buttons_n; btn_s2 <= btn_s1; end
@@ -188,6 +191,7 @@ host_soc #(
 	.tst_rdata    (tst_rdata),
 	.ak_cs(), .ak_wr(), .ak_rd(), .ak_din(), .ak_dout(16'd0), .ak_status(7'd0),
 	.cdda_wr(), .cdda_din(), .cdda_flush(cr_flush), .cdda_dmode(cr_dmode), .cdda_grant(cr_grant),
+	.ring_stat(ring_stat), .ring_rd(ring_rd),
 	.joy_raw      ({ext_r[5], ext_l[5], ext_r[4:0], joy_r, ext_l[4:0], joy_l}),
 	.joy_mask     (kpad),
 	.video_cfg    (video_cfg),
@@ -525,6 +529,7 @@ reg         fl_pend = 0;               // (0.49) a flush waiting for a data sect
 wire        dm_busy = co_dm && (co_st != 3'd0 || (cr_cred != 12'd0 && cr_cnt >= 17'd2));
 reg  [15:0] cr_wp = 0, cr_rp = 0;
 reg  [16:0] cr_cnt = 0;                // words in the ring
+assign ring_stat = {w_max, 7'd0, cr_cnt};
 reg         cw_req = 0;                // the arbiter: a word to write (ci), a pair to read
 reg         crd_req = 0;
 reg         crd_i = 0;                 // words of the pair asked for
@@ -717,6 +722,11 @@ always @(posedge clk_sys) begin
 	tst_s <= {tst_s[0], tst_req_t};
 	if (tst_s[1] ^ tst_s[0]) tst_busy <= 1;
 
+	// (0.50) the word RAMs' waits, for the menu's readout
+	w0_c <= (WR0_REQ && !wr0_ack && !(&w0_c)) ? w0_c + 8'd1 : (WR0_REQ && !wr0_ack) ? w0_c : 8'd0;
+	w1_c <= (WR1_REQ && !wr1_ack && !(&w1_c)) ? w1_c + 8'd1 : (WR1_REQ && !wr1_ack) ? w1_c : 8'd0;
+	if (ring_rd) w_max <= 0;
+	else if (w0_c > w_max || w1_c > w_max) w_max <= w0_c > w1_c ? w0_c : w1_c;
 	// (0.44) the CD audio ring: words in
 	cdc_wr_d <= cdc_wr_m;
 	if (cd_word && (!wait_sos || cdc_sos_m)) begin

@@ -62,14 +62,14 @@ static void put(uint8_t c)
 }
 // 0.30: a readout for the menu while a .chd plays: pieces of the file the
 // Pi asked for again, sectors that took over 25 ms, the longest
-static uint32_t st_lost, st_slow;
+static uint32_t st_lost, st_slow, st_max;
 static uint8_t pi_fc;                // (0.37) the Pi has flow control on
 static uint8_t fc_why, fc_uart;      // (0.41) why (or why not), the Pi's UART: for the readout
 void pi_stats(char *b, int n)
 {
-	// (0.40: f1 when the Pi has flow control on, and how many bytes its RTS held)
-	snprintf_(b, n, "lost %u slow %u p%u f%u u%u h%u", (unsigned)st_lost, (unsigned)st_slow,
-	          (unsigned)pace, (unsigned)fc_why, (unsigned)fc_uart, (unsigned)(PI_CTRL >> 20));
+	// (0.50: lost pieces, slow sectors (over 25 ms), the slowest's ms; the
+	// flow control's p f u h dropped: it works)
+	snprintf_(b, n, "L%u S%u M%u", (unsigned)st_lost, (unsigned)st_slow, (unsigned)st_max);
 }
 static void puts_(const char *s) { while (*s) put((uint8_t)*s++); }
 
@@ -314,7 +314,7 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 	pi_drop();
 	if (!start()) { *why = seen ? "The Pi didn't start mcdpi" : "No answer from the Pi"; return 0; }
 	served = 0;
-	pace = pace_ok = 0; st_lost = st_slow = 0;
+	pace = pace_ok = 0; st_lost = st_slow = st_max = 0;
 	pkt32('O', (uint32_t)f_size(f));
 	int n = wait_pkt('T', 3000);
 	if (n <= 0) {
@@ -366,6 +366,7 @@ int pi_sector(int32_t lba, int ask)
 	if (s_on && s_lba == lba) {
 		uint32_t ms = millis() - s_t;               // (0.30: for the menu's readout)
 		if (ms > 25) st_slow++;
+		if (ms > st_max) st_max = ms;
 		s_on = 0; return 1;
 	}
 	s_on = 0;

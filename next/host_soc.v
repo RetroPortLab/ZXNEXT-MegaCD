@@ -94,6 +94,8 @@ module host_soc #(
 	output reg        cdda_flush = 0,
 	output reg        cdda_dmode = 0,  // (0.48) the ring holds a .chd's data sectors, let out one a grant
 	output reg        cdda_grant = 0,
+	input      [31:0] ring_stat,       // (0.50) read at 0x35 for the menu's readout; the read pulses ring_rd
+	output reg        ring_rd = 0,
 
 	// joystick buttons remapped to keys by the firmware: raw state in, mask out
 	input      [23:0] joy_raw,        // [21:11] right port, [10:0] left port (Minimig _joy bit order, 1 = pressed); [23:22] the pads' Mode buttons, right and left (0.20)
@@ -505,6 +507,7 @@ always @(posedge clk) begin
 	cdda_wr   <= 0;
 	cdda_flush <= 0;
 	cdda_grant <= 0;
+	ring_rd <= 0;
 
 	// PS/2 receive into FIFOs
 	for (ch = 0; ch < 2; ch = ch + 1)
@@ -704,6 +707,7 @@ always @(posedge clk) begin
 				6'h28: begin mem_rdata_io <= {31'd0, brm_dirty}; brm_dirty_clr <= 1; end
 				6'h31: begin mem_rdata_io <= {cmd_new, rst_ev, cdda_ready, 21'd0, cmd_buf[39:32]}; cmd_new <= cmd_in; rst_ev <= rst_in; end
 				6'h32: mem_rdata_io <= cmd_buf[31:0];
+				6'h35: begin mem_rdata_io <= ring_stat; ring_rd <= 1; end
 				6'h33: begin
 				           mem_rdata_io <= {23'd0, pf_r != pf_w, pfifo[pf_r]};
 				           if (pf_r != pf_w) pf_r <= pf_r + 6'd1;
