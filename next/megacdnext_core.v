@@ -520,6 +520,9 @@ wire        cd_word = cdc_wr_m & !cdc_wr_d & (cdc_kind_m == 2'd2 || (cdc_kind_m 
 reg         wait_sos = 1;              // flushed: words dropped until a sector's first
 reg  [11:0] cr_cred = 0;               // (data) words granted, still to let out
 reg   [3:0] co_t = 0;
+reg         co_dm = 0;                 // (0.49) where the pair going out goes: 1 the CD controller
+reg         fl_pend = 0;               // (0.49) a flush waiting for a data sector to finish going out
+wire        dm_busy = co_dm && (co_st != 3'd0 || (cr_cred != 12'd0 && cr_cnt >= 17'd2));
 reg  [15:0] cr_wp = 0, cr_rp = 0;
 reg  [16:0] cr_cnt = 0;                // words in the ring
 reg         cw_req = 0;                // the arbiter: a word to write (ci), a pair to read
@@ -601,11 +604,11 @@ MCD MCD
 	.CDD_REC     (cdd_rec_m),
 	.CDD_DM      (cdd_dm_m),
 
-	.CDC_DATA    (cr_dmode_m ? cr_word : cdc_d_m),
+	.CDC_DATA    (co_dm ? cr_word : cdc_d_m),
 	.CDDA_DATA   (cr_word),
-	.CDC_DAT_WR  (cr_dmode_m ? cr_strobe : cdc_wr_m & (cdc_kind_m == 2'd1 || cdc_kind_m == 2'd2)),
+	.CDC_DAT_WR  (co_dm ? cr_strobe : cdc_wr_m & (cdc_kind_m == 2'd1 || cdc_kind_m == 2'd2)),
 	.CDC_SC_WR   (cdc_wr_m & (cdc_kind_m == 2'd3)),
-	.CDC_CDDA_WR (cr_strobe & !cr_dmode_m),
+	.CDC_CDDA_WR (cr_strobe & !co_dm),
 	.CDDA_WR_READY(mcd_cdda_ready),
 
 	.PCM_SL      (MCD_PCM_SL),
@@ -724,10 +727,13 @@ always @(posedge clk_sys) begin
 	// and out, a pair at a time, into the MCD's FIFO when it has a sector's room
 	cr_strobe <= 0;
 	case (co_st)
-	3'd0: if (cr_cnt >= 17'd2 && (cr_dmode_m ? cr_cred != 12'd0 : mcd_cdda_ready)) begin
-	          crd_req <= 1; crd_i <= 0; crd_n <= 0; co_st <= 3'd1;
-	          if (cr_dmode_m) cr_cred <= cr_cred - 12'd2 + (cr_grant_m ? 12'd1176 : 12'd0);
-	      end
+	3'd0: begin
+		if (!(fl_pend && dm_busy)) co_dm <= cr_dmode_m;
+		if (cr_cnt >= 17'd2 && (co_dm ? cr_cred != 12'd0 : mcd_cdda_ready && !cr_dmode_m)) begin
+			crd_req <= 1; crd_i <= 0; crd_n <= 0; co_st <= 3'd1;
+			if (co_dm) cr_cred <= cr_cred - 12'd2 + (cr_grant_m ? 12'd1176 : 12'd0);
+		end
+	end
 	3'd1: if (crd_n == 2'd2) begin cr_word <= crd_l; co_st <= 3'd2; co_t <= 0; end
 	default: begin
 		// 2 L high, 3 low, 4 R high, 5 low: 8 clocks each
@@ -803,6 +809,27 @@ always @(posedge clk_sys) begin
 				st <= S_WR1;
 			end
 		end
+		else if (ci_n[3]) begin
+			// (0.44) a CD audio word into the ring (0.49: before the word RAMs only
+			// when 8 wait, else after them: the ASIC's scaling needs them)
+			who <= C_CW;
+			sram_a <= W_CDDA + {5'd0, cr_wp};
+			sram_dout <= ci_d[ci_rp]; sram_dout_en <= 1;
+			ci_rp <= ci_rp + 4'd1; cr_wp <= cr_wp + 16'd1; cr_cnt <= cr_cnt + 17'd1;
+			st <= S_WR1;
+		end
+		else if (WR0_REQ && !wr0_ack && rst_n) begin
+			who <= C_W0;
+			sram_a <= W_WR0 + WR0_A;
+			if (!WR0_WE) begin sram_oe_n <= 0; st <= S_RD1; end
+			else begin sram_dout <= WR0_DO; sram_dout_en <= 1; st <= S_WR1; end
+		end
+		else if (WR1_REQ && !wr1_ack && rst_n) begin
+			who <= C_W1;
+			sram_a <= W_WR1 + WR1_A;
+			if (!WR1_WE) begin sram_oe_n <= 0; st <= S_RD1; end
+			else begin sram_dout <= WR1_DO; sram_dout_en <= 1; st <= S_WR1; end
+		end
 		else if (!ci_empty) begin
 			// (0.44) a CD audio word into the ring
 			who <= C_CW;
@@ -818,18 +845,6 @@ always @(posedge clk_sys) begin
 			cr_rp <= cr_rp + 16'd1; cr_cnt <= cr_cnt - 17'd1;
 			crd_i <= 1; if (crd_i) crd_req <= 0;
 			st <= S_RD1;
-		end
-		else if (WR0_REQ && !wr0_ack && rst_n) begin
-			who <= C_W0;
-			sram_a <= W_WR0 + WR0_A;
-			if (!WR0_WE) begin sram_oe_n <= 0; st <= S_RD1; end
-			else begin sram_dout <= WR0_DO; sram_dout_en <= 1; st <= S_WR1; end
-		end
-		else if (WR1_REQ && !wr1_ack && rst_n) begin
-			who <= C_W1;
-			sram_a <= W_WR1 + WR1_A;
-			if (!WR1_WE) begin sram_oe_n <= 0; st <= S_RD1; end
-			else begin sram_dout <= WR1_DO; sram_dout_en <= 1; st <= S_WR1; end
 		end
 		else if (tst_busy) begin
 			who <= C_HOST;
@@ -872,9 +887,13 @@ always @(posedge clk_sys) begin
 	if (!rst_n) begin md_bsy <= 0; prg_bsy <= 0; pb_valid <= 0; pa_valid <= 0; pq_rp <= pq_wp; end
 	// (0.44) the ring emptied: the drive stopped, sought, paused... (or the
 	// console is held); a pair being read is dropped, one going out finishes
-	if (cr_flush || !rst_n) begin
+	// (0.49: a data sector going out finishes first, or the CD controller
+	// would count the next one's words from the middle of a sector; and a pair
+	// goes out whole, or the CD audio's left / right would swap: 0.48's pop)
+	if (cr_flush) begin wait_sos <= 1; fl_pend <= 1; end
+	if (!rst_n || ((cr_flush || fl_pend) && !dm_busy)) begin
 		cr_rp <= 0; cr_wp <= 0; cr_cnt <= 0; ci_rp <= 0; ci_wp <= 0;
-		wait_sos <= 1; cr_cred <= 0;
+		wait_sos <= 1; cr_cred <= 0; fl_pend <= 0;
 		if (co_st == 3'd1) begin co_st <= 3'd0; crd_req <= 0; end
 	end
 end
