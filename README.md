@@ -11,7 +11,7 @@ Port Lab).
 
 > **New in 0.20:** `.chd` discs, decoded by the Next's Raspberry Pi accelerator. The `.chd` stays on the Next's SD card; see [CHD discs](#chd-discs).
 
-> **Status: 0.35, the first builds.** Everything is written, but it has not
+> **Status: 0.36, the first builds.** Everything is written, but it has not
 > been built or run on a Next yet. The big question is whether the whole
 > Mega CD fits the KS3's FPGA (an XC7A35T, which SNESNext already fills to
 > 97 %): two 68000s, the Mega Drive's VDP and sound, and the Mega CD's gate
@@ -193,10 +193,10 @@ MiSTer keeps in block RAM, are in the KS3's SRAM here.
 
 ## Building from source
 
-Double-click `build_all_0.35.bat` (Vivado 2020.2 or newer, the free edition).
+Double-click `build_all_0.36.bat` (Vivado 2020.2 or newer, the free edition).
 It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 (a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
-`release\NEXTMegaCD_0.35.zip`.
+`release\NEXTMegaCD_0.36.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
 need clang and ld.lld: `make -C fw`. The Pi's program (`pi/`) comes
@@ -216,7 +216,9 @@ zig (`pip install ziglang`): `make -C pi`.
   picture needs no frame buffer (`next/video_md.v`). 720p (0.35) is CEA-861's
   750-line frame, locked to the console's: lines of 1648 / 1649 clocks
   (60.05 Hz; PAL games 1969 / 1970, 50.27 Hz, sent as 720p50), each console
-  line shown on two or three output lines (2.86 on average).
+  line shown on two or three output lines (2.86 on average); the hsync ends
+  220 clocks before each line, the odd clock in the front porch (0.36), and
+  scanlines are shared between two lines where a console line ends (0.36).
 - `fw/` is the control CPU's firmware. `fw/mcd.c` plays the CD drive the way
   MiSTer's ARM side does (Main_MiSTer's `megacdd.cpp`): it answers the drive
   commands, reads sectors from the `.bin` files and feeds the CD controller.

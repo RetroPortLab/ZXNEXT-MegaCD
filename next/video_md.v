@@ -167,8 +167,6 @@ wire [10:0] H_ACT = m720 ? 11'd1280 : 11'd720;
 // console's line is two of them), syncs at CEA's places.
 reg         m576 = 0;
 reg         pal720 = 0;               // 720p of a PAL frame: 720p50's hsync place
-wire [10:0] H_SS  = m720 ? (pal720 ? 11'd1720 : 11'd1390) : m576 ? 11'd732 : 11'd736;
-wire [10:0] H_SE  = m720 ? (pal720 ? 11'd1760 : 11'd1430) : m576 ? 11'd796 : 11'd798;
 wire [10:0] H_TOT = m720 ? 11'd1650 : 11'd858;   // (720p: until the first lock)
 wire [9:0]  V_ACT = m720 ? 10'd720  : m576 ? 10'd576 : 10'd480;
 wire [9:0]  V_SS  = m720 ? 10'd725  : m576 ? 10'd581 : 10'd489;
@@ -178,6 +176,16 @@ localparam X0_480 = 11'd8;            // 480p: 704 pixels from x = 8
 
 reg [10:0] h = 0;
 reg  [9:0] v = 0;
+reg [10:0] h_len = 11'd858;           // this line
+// 720p: the hsync ends 220 clocks before the line does, whatever its length
+// (CEA's back porch), so the picture starts the same time after every hsync.
+// (0.35's first build had the hsync at a fixed 1390: a 1649-clock line then
+// started a clock later after its hsync, and the KOORUI, which places the
+// picture by the hsync, moved those lines a pixel right: a step down the
+// picture's edge and in the menu's lines.)  The odd clock is in the front
+// porch: 108 / 109 clocks (CEA 110), PAL 429 / 430 (CEA 440).
+wire [10:0] H_SS  = m720 ? h_len - 11'd260 : m576 ? 11'd732 : 11'd736;
+wire [10:0] H_SE  = m720 ? h_len - 11'd220 : m576 ? 11'd796 : 11'd798;
 reg  [9:0] n_cur = 10'd262;           // console lines in the coming frame
 // (v_tot follows the mode at once: with no game running there is no lock to
 // set it, and a 480p count at 720p never reaches the picture's end or the
@@ -185,7 +193,6 @@ reg  [9:0] n_cur = 10'd262;           // console lines in the coming frame
 wire [9:0] v_tot = m720 ? 10'd750 : {n_cur[8:0], 1'b0};
 reg  [2:0] sync_s = 0;
 reg [10:0] m_out = 0;
-reg [10:0] h_len = 11'd858;           // this line
 reg signed [7:0] adj = 0;             // clocks added to the frame (see above)
 // 720p: the lines after a lock are line_q clocks, the first line_r of them
 // one more; j counts the lines since the lock (0: the one it fell in)
@@ -496,6 +503,30 @@ wire  [8:0] sample = sx;
 reg  [11:0] pix12, pprev = 0;
 reg   [8:0] smp_d = 0;
 reg         de0 = 0, hs0 = 0, vs0 = 0, odd0 = 0, pic0 = 0;
+// 720p scanlines (0.35): a console line is 2.86 output lines, so the dark
+// line can't fall on whole lines evenly (3, 3, 3, 3, 3, 3, 2 looked uneven).
+// The dark band is one output line high at the end of each console line,
+// placed exactly, and each output line is dimmed by how much of it the band
+// covers, in quarters (sc_w 0..4): the same darkness per console line, evenly
+// spaced, the edge shared between two lines.
+// The band is [750k - n, 750k) in 1/750ths of a console line; this output
+// line is [sacc, sacc + n): covered sacc + 2n - 750 before the boundary's
+// line, 750 - sacc in it.
+reg   [9:0] n8_1 = 33, n8_3 = 98, n8_5 = 164, n8_7 = 229;   // n x 1/8, 3/8, 5/8, 7/8
+reg   [2:0] sc_w = 0;
+always @(posedge clk_vid) begin : scw
+	reg [11:0] a1, a2;
+	reg [10:0] sc_ov;
+	n8_1 <= {3'd0, n_cur[9:3]};
+	n8_3 <= {3'd0, n_cur[9:3]} + {2'd0, n_cur[9:2]};
+	n8_5 <= {1'd0, n_cur[9:1]} + {3'd0, n_cur[9:3]};
+	n8_7 <= n_cur - {3'd0, n_cur[9:3]};
+	a1 = {2'd0, sacc} + {2'd0, n_cur};
+	a2 = a1 + {2'd0, n_cur};
+	sc_ov  = (a1 >= 12'd750) ? 11'd750 - {1'b0, sacc} : (a2 > 12'd750) ? a2[10:0] - 11'd750 : 11'd0;
+	sc_w  <= (sc_ov >= {1'b0, n8_7}) ? 3'd4 : (sc_ov >= {1'b0, n8_5}) ? 3'd3 :
+	         (sc_ov >= {1'b0, n8_3}) ? 3'd2 : (sc_ov >= {1'b0, n8_1}) ? 3'd1 : 3'd0;
+end
 always @(posedge clk_vid) begin
 	pix12 <= lbuf[{src_line, sample}];
 	smp_d <= sample;
@@ -521,6 +552,20 @@ function [7:0] dim(input [7:0] c, input [1:0] s);
 endfunction
 
 reg  [23:0] rgb1;
+// c dimmed towards d by w quarters
+function [7:0] part(input [7:0] c, input [7:0] d, input [2:0] w);
+	reg [7:0] e;
+	begin
+		e = c - d;
+		case (w)
+			3'd0: part = c;
+			3'd1: part = c - {2'b00, e[7:2]};
+			3'd2: part = c - {1'b0, e[7:1]};
+			3'd3: part = c - {1'b0, e[7:1]} - {2'b00, e[7:2]};
+			default: part = d;
+		endcase
+	end
+endfunction
 reg         bl_s = 0;
 always @(posedge clk_vid) bl_s <= blend;
 // composite blend: the mean of the pixel and the one before, 8 bits
@@ -533,7 +578,9 @@ wire  [7:0] c_g = bl_s ? mix(pix12[7:4],  pprev[7:4])  : x8(pix12[7:4]);
 wire  [7:0] c_b = bl_s ? mix(pix12[3:0],  pprev[3:0])  : x8(pix12[3:0]);
 reg         de1 = 0, hs1 = 0, vs1 = 0;
 always @(posedge clk_vid) begin
-	rgb1 <= !(de0 && pic0) ? 24'd0 : odd0 ? {dim(c_r, sl_p), dim(c_g, sl_p), dim(c_b, sl_p)} : {c_r, c_g, c_b};
+	rgb1 <= !(de0 && pic0) ? 24'd0
+	      : m720 ? {part(c_r, dim(c_r, sl_p), sc_w), part(c_g, dim(c_g, sl_p), sc_w), part(c_b, dim(c_b, sl_p), sc_w)}
+	      : odd0 ? {dim(c_r, sl_p), dim(c_g, sl_p), dim(c_b, sl_p)} : {c_r, c_g, c_b};
 	de1 <= de0; hs1 <= hs0; vs1 <= vs0;
 end
 
