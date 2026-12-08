@@ -13,7 +13,7 @@
 #include "mcd.h"
 #include "pi.h"
 
-#define VERSION "NEXTMegaCD 0.44"
+#define VERSION "NEXTMegaCD 0.45"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
