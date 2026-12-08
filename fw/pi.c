@@ -63,9 +63,12 @@ static void put(uint8_t c)
 // 0.30: a readout for the menu while a .chd plays: pieces of the file the
 // Pi asked for again, sectors that took over 25 ms, the longest
 static uint32_t st_lost, st_slow, st_max;
+static uint8_t pi_fc;                // (0.37) the Pi has flow control on
 void pi_stats(char *b, int n)
 {
-	snprintf_(b, n, "Pi: lost %u slow %u max %ums p%u", (unsigned)st_lost, (unsigned)st_slow, (unsigned)st_max, (unsigned)pace);
+	// (0.40: f1 when the Pi has flow control on, and how many bytes its RTS held)
+	snprintf_(b, n, "lost %u slow %u %ums p%u f%u h%u", (unsigned)st_lost, (unsigned)st_slow, (unsigned)st_max,
+	          (unsigned)pace, (unsigned)pi_fc, (unsigned)(PI_CTRL >> 20));
 }
 static void puts_(const char *s) { while (*s) put((uint8_t)*s++); }
 
@@ -148,7 +151,6 @@ static int wait_pkt(int t, uint32_t ms)
 }
 
 // (0.37: the answer is the protocol, then 1 if flow control is on)
-static uint8_t pi_fc;
 static int ping(uint32_t d)
 {
 	div = d;

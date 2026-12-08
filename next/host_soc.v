@@ -412,6 +412,7 @@ reg [15:0] ptx_c = 0;
 reg        pi_flow = 0, pi_go = 0;
 reg  [2:0] prts_s = 0;
 reg        ptx_hold = 0;
+reg [11:0] ptx_holds = 0;          // 0.40: bytes the Pi's RTS held back (for the menu's readout)
 reg [20:0] ptx_hc = 0;
 wire       ptx_busy = (ptx_n != 4'd0);
 wire       prx_sec  = (prx_sr == 8'hD1) | (prx_sr == 8'hA1);
@@ -456,6 +457,7 @@ always @(posedge clk) begin
 		ptx_c <= 16'd0;
 		ptx_hc <= ptx_hc + 21'd1;
 		if (!pi_flow || prts_s[2] == pi_go || &ptx_hc) ptx_hold <= 0;
+		else if (ptx_hc == 21'd0 && ~&ptx_holds) ptx_holds <= ptx_holds + 12'd1;
 	end
 	else if (ptx_busy) begin
 		if (ptx_c == pi_div) begin
@@ -702,7 +704,7 @@ always @(posedge clk) begin
 				           mem_rdata_io <= {23'd0, pf_r != pf_w, pfifo[pf_r]};
 				           if (pf_r != pf_w) pf_r <= pf_r + 6'd1;
 				       end
-				6'h34: mem_rdata_io <= {21'd0, prts_s[2], ptx_busy, pfr == 3'd4, pf_secs};
+				6'h34: mem_rdata_io <= {ptx_holds, 9'd0, prts_s[2], ptx_busy, pfr == 3'd4, pf_secs};
 				default: mem_rdata_io <= 32'd0;
 			endcase
 			io_ack <= 1;
