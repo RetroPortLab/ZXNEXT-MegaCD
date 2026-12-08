@@ -122,10 +122,10 @@ static int next_pkt(int *len)
 // nothing more comes)
 static void skip(int n) { while (n-- > 0 && getb_t(5) >= 0) ; }
 
-// one piece (512 bytes at most) of the file the Pi asked for
+// one piece (256 bytes at most, 0.43: was 512) of the file the Pi asked for
 static void serve(void)
 {
-	UINT n = rd_len > 512 ? 512 : rd_len;
+	UINT n = rd_len > 256 ? 256 : rd_len;
 	if (!n) return;
 	if (f_lseek(pf, rd_off) != FR_OK || f_read(pf, pbuf, n, &n) != FR_OK || !n) { rd_len = 0; return; }
 	pkt('F', (const uint8_t *)&rd_off, 4, pbuf, n);
@@ -334,7 +334,11 @@ void pi_service(void)
 	if (k) skip(n);                                // (pings' answers)
 	// (0.26: the file's pieces for up to 3 ms, not one a call: CD audio needs
 	// ~110 KB/s of the .chd)
-	for (uint32_t t = millis(); rd_len && millis() - t < 4; ) serve();      // (0.31: 4 ms)
+	// (0.43: more than one only while a sector is on its way: when one is in,
+	// or none is asked for, back to the drive at once, so the next is asked
+	// for without waiting behind the file's bytes, which the Pi's flow
+	// control now holds back as it needs)
+	for (uint32_t t = millis(); rd_len && millis() - t < 4; ) { serve(); if (pi_state()) break; }
 	if (millis() - last_tx > 20000) pkt('P', 0, 0, 0, 0);   // (mcdpi gives the console back after a minute of silence)
 }
 
