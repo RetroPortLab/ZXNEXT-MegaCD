@@ -490,21 +490,22 @@ wire [15:0] cdc_d_m = cdc_d;
 // ---- 0.44: CD audio through a ring in the SRAM
 // The MCD's CD audio FIFO holds 3.5 sectors (8 KB, all its block RAMs
 // allow); a .chd's sector late by more than that (~47 ms) was a skip.  So
-// CD audio words (CDC kind 2) go first into a ring of 16K words (~14
-// sectors, ~185 ms) in the SRAM, at the top of the cartridge's space (a
-// disc plays with no cartridge), and from it into the MCD's FIFO whenever
+// CD audio words (CDC kind 2) go first into a ring of 64K words (~55
+// sectors, ~0.74 s; 0.44: 16K, too few to ride out the Pi's 300 ms wait for
+// a lost piece of the file) in the SRAM, at the top of the cartridge's space
+// (a disc plays with no cartridge), and from it into the MCD's FIFO whenever
 // that has room for a sector.  The firmware's "room" is the ring's.  A
 // flush (the drive's stop, seek, play, pause...: fw/mcd.c) empties it, so
 // no old audio plays on; words keep their left / right order through it.
-localparam [20:0] W_CDDA = 21'h1FC000;
+localparam [20:0] W_CDDA = 21'h1F0000;   // (0.46: 64K words, was 16K at 1FC000)
 reg  [15:0] ci_d [0:15];               // words in, waiting for the SRAM
 reg   [3:0] ci_wp = 0, ci_rp = 0;
 wire        ci_empty = ci_wp == ci_rp;
 reg         cdc_wr_d = 0;
 wire        cd_word = cdc_wr_m & !cdc_wr_d & (cdc_kind_m == 2'd2);
 reg         in_odd = 0, skip_r = 0;    // the in stream's word parity; drop a lone right word after a flush
-reg  [13:0] cr_wp = 0, cr_rp = 0;
-reg  [14:0] cr_cnt = 0;                // words in the ring
+reg  [15:0] cr_wp = 0, cr_rp = 0;
+reg  [16:0] cr_cnt = 0;                // words in the ring
 reg         cw_req = 0;                // the arbiter: a word to write (ci), a pair to read
 reg         crd_req = 0;
 reg         crd_i = 0;                 // words of the pair asked for
@@ -513,7 +514,7 @@ reg   [1:0] crd_n = 0;                 // words of the pair read
 reg   [2:0] co_st = 0;                 // out: 0 idle, 1 read pair, 2..5 strobe L / gap / R / gap
 reg  [15:0] cr_word = 0;               // to the MCD's CD audio (its own data port: rtl/MCD/MCD.vhd)
 reg         cr_strobe = 0;
-assign cdda_ready = (cr_cnt + 15'd16) <= (15'd16384 - 15'd1176);
+assign cdda_ready = (cr_cnt + 17'd16) <= (17'd65536 - 17'd1176);
 wire  [3:0] ci_n = ci_wp - ci_rp;
 
 MCD MCD
@@ -707,7 +708,7 @@ always @(posedge clk_sys) begin
 	// and out, a pair at a time, into the MCD's FIFO when it has a sector's room
 	cr_strobe <= 0;
 	case (co_st)
-	3'd0: if (cr_cnt >= 15'd2 && mcd_cdda_ready) begin crd_req <= 1; crd_i <= 0; crd_n <= 0; co_st <= 3'd1; end
+	3'd0: if (cr_cnt >= 17'd2 && mcd_cdda_ready) begin crd_req <= 1; crd_i <= 0; crd_n <= 0; co_st <= 3'd1; end
 	3'd1: if (crd_n == 2'd2) begin cr_word <= crd_l; co_st <= 3'd2; end
 	3'd2: begin cr_strobe <= 1; co_st <= 3'd3; end
 	3'd3: begin cr_word <= crd_r; co_st <= 3'd4; end
@@ -780,16 +781,16 @@ always @(posedge clk_sys) begin
 		else if (!ci_empty) begin
 			// (0.44) a CD audio word into the ring
 			who <= C_CW;
-			sram_a <= W_CDDA + {7'd0, cr_wp};
+			sram_a <= W_CDDA + {5'd0, cr_wp};
 			sram_dout <= ci_d[ci_rp]; sram_dout_en <= 1;
-			ci_rp <= ci_rp + 4'd1; cr_wp <= cr_wp + 14'd1; cr_cnt <= cr_cnt + 15'd1;
+			ci_rp <= ci_rp + 4'd1; cr_wp <= cr_wp + 16'd1; cr_cnt <= cr_cnt + 17'd1;
 			st <= S_WR1;
 		end
 		else if (crd_req) begin
 			// (0.44) a word of the pair going out
 			who <= C_CR;
-			sram_a <= W_CDDA + {7'd0, cr_rp}; sram_oe_n <= 0;
-			cr_rp <= cr_rp + 14'd1; cr_cnt <= cr_cnt - 15'd1;
+			sram_a <= W_CDDA + {5'd0, cr_rp}; sram_oe_n <= 0;
+			cr_rp <= cr_rp + 16'd1; cr_cnt <= cr_cnt - 17'd1;
 			crd_i <= 1; if (crd_i) crd_req <= 0;
 			st <= S_RD1;
 		end
