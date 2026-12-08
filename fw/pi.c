@@ -10,7 +10,7 @@
 // Starting it: the Pi's serial console (115200 baud, prompt "SUP> "), as
 // .pisend and the NextPi tools do: admin mode, mcdpi copied to /tmp in
 // base64 if it isn't there yet (it stays until the Pi is switched off), then
-// run; it answers "MCDPI6 3" and both sides go to 3 Mbit/s.
+// run; it answers "MCDPI7 3" and both sides go to 3 Mbit/s.
 //
 // GPL-3.0
 #include "lib.h"
@@ -212,7 +212,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to /tmp/mcdpi6, in base64 (one line at a
+// mcdpi.gz from the core's folder to /tmp/mcdpi7, in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -235,7 +235,7 @@ static int upload(void)
 		ok = wait_for("\n", 1000);
 	}
 	f_close(&f);
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi6 && chmod +x /tmp/mcdpi6; rm -f /tmp/m.gz\r");
+	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi7 && chmod +x /tmp/mcdpi7; rm -f /tmp/m.gz\r");
 	return ok && wait_for("SUP", 5000);
 }
 
@@ -259,15 +259,15 @@ static int start(void)
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
 		// (the command's own echo has HA''VE and NE''ED split)
-		puts_("test -x /tmp/mcdpi6 && echo HA''VE || echo NE''ED\r");
+		puts_("test -x /tmp/mcdpi7 && echo HA''VE || echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
-		puts_("/tmp/mcdpi6\r");
+		puts_("/tmp/mcdpi7\r");
 		ok = 0;
-		if (wait_for("MCDPI6 ", 5000)) {
+		if (wait_for("MCDPI7 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
 			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));

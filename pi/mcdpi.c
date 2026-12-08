@@ -39,7 +39,7 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     6           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     7           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
 #define NSLOT     10          // decoded hunks kept (0.29: 10, was 8)
 #define AHEAD     6           // hunks read ahead of the one playing (0.29: 6, about 0.6 s of audio)
@@ -100,7 +100,7 @@ static void again_if_gap(void)
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	long ms = (now.tv_sec - last_again.tv_sec) * 1000 + (now.tv_nsec - last_again.tv_nsec) / 1000000;
-	if (ms < 15) return;                      // (0.31: 15 ms, was 30)
+	if (ms < 30) return;                      // (0.33: 30 ms again)
 	last_again = now;
 	send_read(rd_off + rd_got, rd_len - rd_got);
 }
@@ -121,7 +121,8 @@ static size_t link_fread(void *ptr, size_t size, size_t nmemb, core_file *f)
 		uint32_t before = rd_got;
 		struct timespec t;
 		clock_gettime(CLOCK_REALTIME, &t);
-		t.tv_nsec += 80000000L;                  // (0.31: 80 ms; 0.25: 300 ms, was 1 s)
+		t.tv_nsec += 300000000L;                 // (0.33: 300 ms again: 0.31's 80 ms asked again for pieces only slow, and
+		                                         // each such ask slowed the core's line; a lost last piece shows by the empty one after it)
 		if (t.tv_nsec >= 1000000000L) { t.tv_sec++; t.tv_nsec -= 1000000000L; }
 		int r = 0;
 		while (rd_got == before && r != ETIMEDOUT) r = pthread_cond_timedwait(&cv, &mx, &t);
