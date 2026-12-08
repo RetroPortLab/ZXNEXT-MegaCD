@@ -41,7 +41,7 @@ typedef struct {
 	uint8_t file;           // which FILE line of the .cue (0 the first)
 } track_t;
 
-#define MAX_TRACKS 65       // (0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
+#define MAX_TRACKS 54       // (0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
 static track_t trk[MAX_TRACKS + 1];
 static int ntrk;                 // toc.last
 static int32_t toc_end;
@@ -66,6 +66,7 @@ static uint8_t stat[10] = { 0xB, 0, 0, 0, 0, 0, 0, 0, 0, 0x4 };
 static uint8_t comm[10];
 static uint8_t has_command;
 static uint8_t cdda_room;
+static uint8_t late;               // 0.47: the tick's .chd sector wasn't in
 
 static uint8_t secbuf[2352] __attribute__((aligned(4)));
 
@@ -563,7 +564,7 @@ static void update(void)
 	else if (status == CD_STAT_PLAY) {
 		if (latency > 0) { latency--; return; }
 		if (idx >= ntrk) { status = CD_STAT_END; return; }
-		if (is_chd) { if (!chd_play()) return; }
+		if (is_chd) { if (!chd_play()) { late = 1; return; } }
 		else if (!trk[idx].type && !cdda_room) return;    // the CD audio buffer is full: next time
 		else if (trk[idx].type) sector_data();
 		else {
@@ -602,7 +603,7 @@ static void update(void)
 // CD audio plays so its buffer stays full
 void mcd_poll(void)
 {
-	static uint32_t next;
+	static uint32_t next, due;
 	static uint8_t adj;
 	uint32_t in = CDD_IN;
 	cdda_room = (in >> 29) & 1;
@@ -625,15 +626,31 @@ void mcd_poll(void)
 	// has room and none is asked for: a sector takes 8 ms on the line, so
 	// with 10 ms ticks one late by 2 ms cost a whole tick, and the audio
 	// came at 50 sectors a second, not 75: it skipped
-	if (is_chd && !is_data && status == CD_STAT_PLAY && latency == 0) {
+	// (0.47: a data sector that was late, too: video streamed from the disc
+	// fell behind for good, as each late sector cost a whole tick)
+	int chd_play = is_chd && status == CD_STAT_PLAY && latency == 0;
+	if (chd_play) {
 		int st = pi_state();
-		if (st == 1 || (st == 2 && cdda_room)) next = now;
+		if (st == 1 && (late || !is_data)) next = now;
+		else if (!is_data && st == 2 && cdda_room) next = now;
 	}
 	if ((int32_t)(now - next) < 0) return;
-	if (!is_data && status == CD_STAT_PLAY && latency == 0) { next = now + 10; adj = 0; }
-	else { next = now + 13 + (!adj ? 1 : 0); if (++adj >= 3) adj = 0; }
 	if (has_command) { send_status(); has_command = 0; }
+	late = 0;
 	update();
+	if (!is_data && status == CD_STAT_PLAY && latency == 0) { next = due = now + 10; adj = 0; return; }
+	uint32_t step = 13 + (!adj ? 1 : 0);
+	if (++adj >= 3) adj = 0;
+	if (chd_play && is_data && status == CD_STAT_PLAY) {
+		// (0.47) a .chd's data: 75 sectors a second on average, from when
+		// they were due, not from when a late one came (catching up at most
+		// 1 a 6 ms; one 200 ms behind or more: the schedule from now)
+		if (late) { next = now + step; return; }     // (it comes: the tick at once, above)
+		due += step;
+		if ((int32_t)(now - due) > 200) due = now + step;
+		next = (int32_t)(due - now) < 6 ? now + 6 : due;
+	}
+	else next = due = now + step;
 }
 
 int mcd_is_chd(void) { return is_chd; }
