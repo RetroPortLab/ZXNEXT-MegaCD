@@ -102,8 +102,10 @@ static int next_pkt(int *len)
 	if (t == 'R') {
 		if (rd_len) {                                // asked again: lost
 			st_lost++;
-			// (0.37: no pause with flow control: the Pi says when it's full)
-			if (!(div & FLOW)) { pace = pace ? (pace < 8 ? pace * 2 : 8) : 2; pace_ok = 0; }
+			// (0.39: the pause again whether flow control is on or not: 0.37 / 0.38
+			// left it out with flow control, and it didn't help: the Next may not
+			// bring the Pi's GPIO 17 to the FPGA, so nothing held the bytes back)
+			pace = pace ? (pace < 8 ? pace * 2 : 8) : 2; pace_ok = 0;
 		}
 		rd_off = pi_get32(); rd_len = pi_get32();
 		return 0;
