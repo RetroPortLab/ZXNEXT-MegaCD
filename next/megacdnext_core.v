@@ -78,6 +78,7 @@ module megacdnext_core #(
 	output        uart_tx,
 	input         pi_rx,         // 0.20: the Pi accelerator's serial line (CHD discs)
 	output        pi_tx,
+	input         pi_rts,        // 0.37: the Pi's RTS (GPIO 17): low, it can take more (0.38: the port, which 0.37 left out)
 
 	// video (to video_md, clk_sys)
 	output  [3:0] vid_r, vid_g, vid_b,
@@ -218,7 +219,8 @@ host_soc #(
 	.cdd_dm       (cdd_dm),
 	.cdd_rec      (cdd_rec),
 	.pi_rx        (pi_rx),
-	.pi_tx        (pi_tx)
+	.pi_tx        (pi_tx),
+	.pi_rts       (pi_rts)
 );
 
 next_keyb keyb (.clk(clk_sys), .row_n(keyb_row_n), .col_n(keyb_col_n), .matrix(keyb_matrix));
