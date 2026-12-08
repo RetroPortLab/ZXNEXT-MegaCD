@@ -39,7 +39,7 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     8           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     9           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
 #define NSLOT     10          // decoded hunks kept (0.29: 10, was 8)
 #define AHEAD     6           // hunks read ahead of the one playing (0.29: 6, about 0.6 s of audio)
@@ -371,8 +371,23 @@ static void job(int cmd, uint32_t a)
 // UART, so the registers are set here (root: NextPi's admin mode).
 static volatile uint32_t *gpio, *aux;
 static uint32_t fsel1_saved, cntl_saved;
+// 0.41: what happened, for the core's readout: fc_why 1 on (mini UART), 2 on
+// (PL011, CRTSCTS), 10 + errno/16.. no /dev/mem, 11 no mmap, 12 not a UART we
+// know; uart_kind 1 mini UART (ttyS0), 2 PL011 (ttyAMA0), 0 other
+static uint8_t fc_why, uart_kind, fc_err;
+static int pl011;
+static volatile uint32_t *uart0;
+static void which_uart(void)
+{
+	char l[64]; ssize_t n = readlink("/proc/self/fd/0", l, sizeof(l) - 1);
+	if (n <= 0) return;
+	l[n] = 0;
+	if (strstr(l, "ttyS")) uart_kind = 1;
+	else if (strstr(l, "ttyAMA")) uart_kind = 2;
+}
 static int flow_on(void)
 {
+	which_uart();
 	uint32_t base = 0x20000000;                   // (the Pi Zero's; read from the device tree if it's there)
 	int fd = open("/proc/device-tree/soc/ranges", O_RDONLY);
 	if (fd >= 0) {
@@ -384,11 +399,22 @@ static int flow_on(void)
 		close(fd);
 	}
 	fd = open("/dev/mem", O_RDWR | O_SYNC);
-	if (fd < 0) return 0;
+	if (fd < 0) { fc_why = 10; fc_err = (uint8_t)errno; return 0; }
 	void *g = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base + 0x200000);
-	void *a = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base + 0x215000);
+	void *a = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base + (uart_kind == 2 ? 0x201000 : 0x215000));
 	close(fd);
-	if (g == MAP_FAILED || a == MAP_FAILED) return 0;
+	if (g == MAP_FAILED || a == MAP_FAILED) { fc_why = 11; fc_err = (uint8_t)errno; return 0; }
+	if (uart_kind == 2) {
+		// 0.41: the PL011 (ttyAMA0): its auto-RTS alone (UARTCR bit 14, not
+		// CTS: GPIO 16 isn't wired to it), set again after the speed; GPIO 17
+		// is its RTS at ALT3
+		gpio = g; uart0 = a;
+		fsel1_saved = gpio[1];
+		gpio[1] = (fsel1_saved & ~(7u << 21)) | (7u << 21);
+		pl011 = 1; fc_why = 2;
+		return 1;
+	}
+	if (uart_kind != 1) { fc_why = 12; return 0; }
 	gpio = g; aux = a;
 	fsel1_saved = gpio[1];
 	cntl_saved = aux[0x60 / 4];
@@ -397,13 +423,15 @@ static int flow_on(void)
 	aux[0x60 / 4] = (cntl_saved & ~0x7Cu) | 0x04 | 0x30;
 	// GPIO 17: ALT5 (RTS1)
 	gpio[1] = (fsel1_saved & ~(7u << 21)) | (2u << 21);
+	fc_why = 1;
 	return 1;
 }
 static void flow_off(void)
 {
 	if (!gpio) return;
 	gpio[1] = (gpio[1] & ~(7u << 21)) | (fsel1_saved & (7u << 21));
-	aux[0x60 / 4] = cntl_saved;
+	if (aux) aux[0x60 / 4] = cntl_saved;
+	if (uart0) uart0[0x30 / 4] &= ~(1u << 14);
 }
 
 // ------------------------------------------------------------ the console
@@ -469,6 +497,7 @@ int main(void)
 	tcflush(0, TCIFLUSH);
 	// (again, in case the driver rewrote the control register with the speed)
 	if (aux) aux[0x60 / 4] = (aux[0x60 / 4] & ~0x7Cu) | 0x04 | 0x30;
+	if (uart0) uart0[0x30 / 4] = (uart0[0x30 / 4] & ~(1u << 15)) | (1u << 14);
 
 	for (int i = 0; i < NSLOT; i++) slot[i].hunk = -1;
 	last_rx = time(0);
@@ -516,7 +545,7 @@ int main(void)
 			int len = need - 5;
 			uint8_t *p = pk + 3;
 			switch (pk[0]) {
-			case 'P': { uint8_t v[2] = { PROTO, gpio != 0 }; send_pkt('p', v, 2); break; }   // (0.37: and flow control)
+			case 'P': { uint8_t v[5] = { PROTO, gpio != 0, fc_why, uart_kind, fc_err }; send_pkt('p', v, 5); break; }   // (0.37: and flow control; 0.41: why, which UART)
 			case 'O': if (len >= 4) job('O', get32(p)); break;
 			case 'S': if (len >= 4) job('S', get32(p)); break;
 			case 'Q': restore(); return 0;

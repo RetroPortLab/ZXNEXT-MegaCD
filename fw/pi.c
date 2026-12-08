@@ -10,7 +10,7 @@
 // Starting it: the Pi's serial console (115200 baud, prompt "SUP> "), as
 // .pisend and the NextPi tools do: admin mode, mcdpi copied to /tmp in
 // base64 if it isn't there yet (it stays until the Pi is switched off), then
-// run; it answers "MCDPI8 3" and both sides go to 3 Mbit/s.
+// run; it answers "MCDPI9 3" and both sides go to 3 Mbit/s.
 //
 // GPL-3.0
 #include "lib.h"
@@ -62,13 +62,14 @@ static void put(uint8_t c)
 }
 // 0.30: a readout for the menu while a .chd plays: pieces of the file the
 // Pi asked for again, sectors that took over 25 ms, the longest
-static uint32_t st_lost, st_slow, st_max;
+static uint32_t st_lost, st_slow;
 static uint8_t pi_fc;                // (0.37) the Pi has flow control on
+static uint8_t fc_why, fc_uart;      // (0.41) why (or why not), the Pi's UART: for the readout
 void pi_stats(char *b, int n)
 {
 	// (0.40: f1 when the Pi has flow control on, and how many bytes its RTS held)
-	snprintf_(b, n, "lost %u slow %u %ums p%u f%u h%u", (unsigned)st_lost, (unsigned)st_slow, (unsigned)st_max,
-	          (unsigned)pace, (unsigned)pi_fc, (unsigned)(PI_CTRL >> 20));
+	snprintf_(b, n, "lost %u slow %u p%u f%u u%u h%u", (unsigned)st_lost, (unsigned)st_slow,
+	          (unsigned)pace, (unsigned)fc_why, (unsigned)fc_uart, (unsigned)(PI_CTRL >> 20));
 }
 static void puts_(const char *s) { while (*s) put((uint8_t)*s++); }
 
@@ -158,7 +159,7 @@ static int ping(uint32_t d)
 	for (int i = 0; i < 4; i++) {
 		pkt('P', 0, 0, 0, 0);
 		int n = wait_pkt('p', 30);
-		if (n >= 0) { pi_getb(); pi_fc = n >= 2 ? pi_getb() : 0; skip(n - 2); return 1; }
+		if (n >= 0) { pi_getb(); pi_fc = n >= 2 ? pi_getb() : 0; fc_why = n >= 3 ? pi_getb() : 0; fc_uart = n >= 4 ? pi_getb() : 0; skip(n - 4); return 1; }
 	}
 	return 0;
 }
@@ -228,7 +229,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to /tmp/mcdpi8, in base64 (one line at a
+// mcdpi.gz from the core's folder to /tmp/mcdpi9, in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -251,7 +252,7 @@ static int upload(void)
 		ok = wait_for("\n", 1000);
 	}
 	f_close(&f);
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi8 && chmod +x /tmp/mcdpi8; rm -f /tmp/m.gz\r");
+	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi9 && chmod +x /tmp/mcdpi9; rm -f /tmp/m.gz\r");
 	return ok && wait_for("SUP", 5000);
 }
 
@@ -285,15 +286,15 @@ static int start(void)
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
 		// (the command's own echo has HA''VE and NE''ED split)
-		puts_("test -x /tmp/mcdpi8 && echo HA''VE || echo NE''ED\r");
+		puts_("test -x /tmp/mcdpi9 && echo HA''VE || echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
-		puts_("/tmp/mcdpi8\r");
+		puts_("/tmp/mcdpi9\r");
 		ok = 0;
-		if (wait_for("MCDPI8 ", 5000)) {
+		if (wait_for("MCDPI9 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
 			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));
@@ -313,7 +314,7 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 	pi_drop();
 	if (!start()) { *why = seen ? "The Pi didn't start mcdpi" : "No answer from the Pi"; return 0; }
 	served = 0;
-	pace = pace_ok = 0; st_lost = st_slow = st_max = 0;
+	pace = pace_ok = 0; st_lost = st_slow = 0;
 	pkt32('O', (uint32_t)f_size(f));
 	int n = wait_pkt('T', 3000);
 	if (n <= 0) {
@@ -360,7 +361,6 @@ int pi_sector(int32_t lba, int ask)
 	}
 	if (s_on && s_lba == lba) {
 		uint32_t ms = millis() - s_t;               // (0.30: for the menu's readout)
-		if (ms > st_max) st_max = ms;
 		if (ms > 25) st_slow++;
 		s_on = 0; return 1;
 	}
