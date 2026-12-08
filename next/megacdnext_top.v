@@ -222,6 +222,7 @@ video_md video
 	.narrow   (video_cfg[5]),
 	.blend    (video_cfg[6]),
 	.border   (video_cfg[7]),
+	.pal576   (video_cfg[8]),
 	.io_osd   (io_osd),
 	.io_strobe(io_strobe),
 	.io_din   (io_din),

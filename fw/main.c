@@ -13,7 +13,7 @@
 #include "mcd.h"
 #include "pi.h"
 
-#define VERSION "NEXTMegaCD 0.33"
+#define VERSION "NEXTMegaCD 0.34"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -66,6 +66,7 @@ static uint8_t aspect43 = 1;     // 720p: 4:3 (896 wide) instead of wider (1024)
 static uint8_t hdmi_audio = 1;
 static uint8_t vga_mode;         // VGA connector: 0 as the Next is set up, 1 31 kHz, 2 15 kHz RGB
 static int8_t  next_rgb = -1;    // /machines/next/config.ini scandoubler=0: RGB (SCART)
+static uint8_t pal576;           // 0.34: 480p, but PAL games at 720x576p 50 Hz
 static uint8_t hdmi720 = 1;      // (0.16: 720p on a new install) HDMI as 1280x720p 60 Hz instead of 720x480p (VGA then off)
 static uint8_t autoload = 1;
 static uint8_t sprlimit;         // more sprites a line than the real console (less flicker)
@@ -94,7 +95,7 @@ static const struct { const char *key; uint8_t *v; uint8_t max; } cfg_num[] = {
 	{ "mdpads", &mdpad, 1 }, { "pad3", &pad3, 1 }, { "joyswap", &joyswap, 1 }, { "scanlines", &scanlines, 3 },
 	{ "hdmi_audio", &hdmi_audio, 1 }, { "autoload", &autoload, 1 }, { "cram_dots", &cramdots, 1 },
 	{ "ram_cart", &ramcart, 1 }, { "border", &border, 1 }, { "blend", &blend, 1 }, { "h32_narrow", &narrow, 1 },
-	{ "sharp", &sharp, 1 }, { "audio_filter", &afilt, 2 }, { "audio_boost", &aboost, 2 },
+	{ "sharp", &sharp, 1 }, { "pal576", &pal576, 1 }, { "audio_filter", &afilt, 2 }, { "audio_boost", &aboost, 2 },
 };
 #define CFG_NUMS (sizeof(cfg_num) / sizeof(cfg_num[0]))
 
@@ -167,7 +168,7 @@ static __attribute__((noinline)) void cfg_load(void)
 // ------------------------------------------------------------ core control
 static void set_video(void)
 {
-	VIDEO = (scanlines & 3) | (aspect43 << 3) | (sharp << 4) | (narrow << 5) | (blend << 6) | (border << 7) | ((uint32_t)hdmi720 << 14);
+	VIDEO = (scanlines & 3) | (aspect43 << 3) | (sharp << 4) | (narrow << 5) | (blend << 6) | (border << 7) | ((uint32_t)pal576 << 8) | ((uint32_t)hdmi720 << 14);
 	int rgb = vga_mode == 2 || (vga_mode == 0 && next_rgb == 1);
 	MISC  = (hdmi_audio ? 0 : MISC_DVI) | (rgb ? MISC_RGB15K : 0);
 }
@@ -615,7 +616,7 @@ static void draw_menu(void)
 			                  break;
 			case MI_SCAN:     osd_item(l, IC_VIDEO, "Scanlines", scan_names[scanlines], sel, 1); break;
 			case MI_HDMI:     osd_item(l, IC_AUDIO, "HDMI audio", hdmi_audio ? "on" : "off (DVI)", sel, 1); break;
-			case MI_TIMING:   osd_item(l, IC_VIDEO, "HDMI video", hdmi720 ? "720p (VGA off)" : "480p", sel, 1); break;
+			case MI_TIMING:   osd_item(l, IC_VIDEO, "HDMI video", hdmi720 ? "720p (VGA off)" : pal576 ? "480p, PAL 576p" : "480p", sel, 1); break;
 			case MI_VGA:      { int rgb = vga_mode == 2 || (vga_mode == 0 && next_rgb == 1);
 			                    osd_item(l, IC_VIDEO, "VGA", vga_mode == 1 ? "31 kHz" : vga_mode == 2 ? "15 kHz RGB" : rgb ? "as Next: RGB" : "as Next: 31 kHz", sel, 1); break; }
 			case MI_AUTO:     osd_item(l, IC_CD, "Start last game", autoload ? "yes" : "no", sel, 1); break;
@@ -748,7 +749,8 @@ static __attribute__((noinline)) void menu_key(int k)
 			case MI_ASPECT: if (hdmi720) { aspect43 = !aspect43; set_video(); cfg_save(); } break;
 			case MI_SCAN:   scanlines = (scanlines + d) & 3; set_video(); cfg_save(); break;
 			case MI_HDMI:   hdmi_audio = !hdmi_audio; set_video(); cfg_save(); break;
-			case MI_TIMING: hdmi720 = !hdmi720; set_video(); cfg_save(); break;
+			case MI_TIMING: if (hdmi720) hdmi720 = 0; else if (!pal576) pal576 = 1; else { pal576 = 0; hdmi720 = 1; }   // 480p, 480p + PAL 576p, 720p
+			                set_video(); cfg_save(); break;
 			case MI_VGA:    vga_mode = (vga_mode + (d < 0 ? 2 : 1)) % 3; set_video(); cfg_save(); break;
 			case MI_AUTO:   autoload = !autoload; cfg_save(); break;
 			case MI_EXIT:   if (k == MK_ENTER) { menu_close(); return; } break;

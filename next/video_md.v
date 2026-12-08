@@ -40,6 +40,7 @@ module video_md
 	input         dvi_mode,
 	input         aspect43,     // 720p: 896 pixels wide (4:3) instead of 1024
 	input         mode720,      // HDMI as 1280x720p (clk_vid then 74.25 MHz) instead of 720x480p
+	input         pal576,       // 0.34: PAL frames as 720x576p 50 Hz (not 720p, not 15 kHz)
 	input         sharp,        // 720p: whole pixels (H40 4x, H32 5x, or 4x narrow)
 	input         narrow,       // H32 at H40's pixel width (as a TV shows it), not stretched
 	input         blend,        // each pixel mixed with the one before (composite-like)
@@ -147,13 +148,18 @@ end
 reg        m720 = 0;
 reg  [1:0] m720_s = 0;
 wire [10:0] H_ACT = m720 ? 11'd1280 : 11'd720;
-wire [10:0] H_SS  = m720 ? 11'd1328 : 11'd736;
-wire [10:0] H_SE  = m720 ? 11'd1368 : 11'd798;
+// NEXTMegaCD 0.34 (as NEXTNESLite 0.5): PAL frames (312 / 313 console
+// lines, 624 / 626 output lines) can go out as 720x576p 50 Hz: 576 picture
+// lines (288 console lines), 858-clock lines (CEA's 864, 0.7 % off: the
+// console's line is two of them), syncs at CEA's places.
+reg         m576 = 0;
+wire [10:0] H_SS  = m720 ? 11'd1328 : m576 ? 11'd732 : 11'd736;
+wire [10:0] H_SE  = m720 ? 11'd1368 : m576 ? 11'd796 : 11'd798;
 wire [10:0] H_TOT = m720 ? 11'd1573 : 11'd858;
-wire [9:0]  V_ACT = m720 ? 10'd720  : 10'd480;
-wire [9:0]  V_SS  = m720 ? 10'd725  : 10'd489;
-wire [9:0]  V_SE  = m720 ? 10'd730  : 10'd495;
-wire [9:0]  ADJ_LINE = m720 ? 10'd722 : 10'd482;
+wire [9:0]  V_ACT = m720 ? 10'd720  : m576 ? 10'd576 : 10'd480;
+wire [9:0]  V_SS  = m720 ? 10'd725  : m576 ? 10'd581 : 10'd489;
+wire [9:0]  V_SE  = m720 ? 10'd730  : m576 ? 10'd586 : 10'd495;
+wire [9:0]  ADJ_LINE = m720 ? 10'd722 : m576 ? 10'd578 : 10'd482;
 localparam X0_480 = 11'd8;            // 480p: 704 pixels from x = 8
 
 reg [10:0] h = 0;
@@ -200,7 +206,10 @@ wire [33:0] dv_try = {dv_rem[31:0], dv_num[32]} - {1'b0, dv_den};
 // With the border on, the picture's first line is the border's: top is then
 // negative (lines skipped) to show the middle 240 of NTSC 243 / 259 and PAL
 // 288 / 294 (V28 / V30).
-wire [9:0] top    = !bd_s ? (v224_s ? 10'd8 : 10'd0)
+// (576p: 288 console lines shown: V28 32 down, V30 24; with the border PAL
+// V28's 288 all, V30's 294 less 3 at the top)
+wire [9:0] top    = m576  ? (bd_s ? (v224_s ? 10'd0 : -10'd3) : (v224_s ? 10'd32 : 10'd24))
+                  : !bd_s ? (v224_s ? 10'd8 : 10'd0)
                   : pal_s ? (v224_s ? -10'd24 : -10'd27)
                   :         (v224_s ? -10'd2  : -10'd10);
 wire [9:0] k      = m720 ? 10'd3 : 10'd2;
@@ -208,6 +217,7 @@ wire [9:0] k      = m720 ? 10'd3 : 10'd2;
 always @(posedge clk_vid) begin
 	m720_s   <= {m720_s[0], mode720};
 	m720     <= m720_s[1];
+	m576     <= !m720 && !rgb15k && pal576 && n_cur > 10'd280;
 	sync_s   <= {sync_s[1:0], sync_t};
 	t_nom    <= v_tot * H_TOT;
 
@@ -293,7 +303,7 @@ always @(posedge clk_vid) begin
 	end
 end
 wire [10:0] src_s = {1'b0, vq} - {top[9], top};          // signed: < 0 above the picture
-wire        src_in = !src_s[10] && (bd_s ? vq < 10'd240 : src_s[9:0] < (v224_s ? 10'd224 : 10'd240));
+wire        src_in = !src_s[10] && (bd_s ? vq < (m576 ? 10'd288 : 10'd240) : src_s[9:0] < (v224_s ? 10'd224 : 10'd240));
 wire  [1:0] src_line = src_s[1:0];
 
 // the pixel: a step of NX/DENX source pixels per output pixel from x = X0,
@@ -564,7 +574,7 @@ wire [9:0] tmds0, tmds1, tmds2;
 hdmi_tx #(.VIDEO_RATE(74.25E6), .VIDEO_RATE_HZ(74250000), .AUDIO_RATE(48000), .VIC(2)) tx
 (
 	.clk     (clk_vid),
-	.vic     (m720 ? 7'd4 : 7'd2),
+	.vic     (m720 ? 7'd4 : m576 ? 7'd17 : 7'd2),
 	.reset   (rst_pix[3]),
 	.rgb_in  (h_rgb),
 	.de_in   (h_de),
