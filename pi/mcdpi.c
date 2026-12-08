@@ -39,7 +39,7 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     9           // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     10          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
 #define NSLOT     10          // decoded hunks kept (0.29: 10, was 8)
 #define AHEAD     6           // hunks read ahead of the one playing (0.29: 6, about 0.6 s of audio)
@@ -388,6 +388,28 @@ static void which_uart(void)
 static int flow_on(void)
 {
 	which_uart();
+	if (uart_kind == 2) {
+		// 0.42, the PL011 (ttyAMA0, Mike's NextPi: 0.41 said u2 f11, /dev/mem
+		// can't map the UART, its driver holds it): Linux's own flow control
+		// (CRTSCTS, main), GPIO 17 its RTS and 16 its CTS (ALT3), through
+		// /dev/gpiomem; GPIO 16 pulled down, so CTS always says "send" (the
+		// FPGA doesn't drive it)
+		int fd = open("/dev/gpiomem", O_RDWR | O_SYNC);
+		if (fd < 0) { fc_why = 13; fc_err = (uint8_t)errno; return 0; }
+		void *g = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		close(fd);
+		if (g == MAP_FAILED) { fc_why = 14; fc_err = (uint8_t)errno; return 0; }
+		gpio = g;
+		fsel1_saved = gpio[1];
+		gpio[37] = 1;                                  // GPPUD: pull down
+		for (volatile int i = 0; i < 1000; i++) ;
+		gpio[38] = 1u << 16;                           // GPPUDCLK0: GPIO 16
+		for (volatile int i = 0; i < 1000; i++) ;
+		gpio[37] = 0; gpio[38] = 0;
+		gpio[1] = (fsel1_saved & ~(0x3Fu << 18)) | (7u << 18) | (7u << 21);
+		pl011 = 1; fc_why = 2;
+		return 1;
+	}
 	uint32_t base = 0x20000000;                   // (the Pi Zero's; read from the device tree if it's there)
 	int fd = open("/proc/device-tree/soc/ranges", O_RDONLY);
 	if (fd >= 0) {
@@ -404,16 +426,6 @@ static int flow_on(void)
 	void *a = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base + (uart_kind == 2 ? 0x201000 : 0x215000));
 	close(fd);
 	if (g == MAP_FAILED || a == MAP_FAILED) { fc_why = 11; fc_err = (uint8_t)errno; return 0; }
-	if (uart_kind == 2) {
-		// 0.41: the PL011 (ttyAMA0): its auto-RTS alone (UARTCR bit 14, not
-		// CTS: GPIO 16 isn't wired to it), set again after the speed; GPIO 17
-		// is its RTS at ALT3
-		gpio = g; uart0 = a;
-		fsel1_saved = gpio[1];
-		gpio[1] = (fsel1_saved & ~(7u << 21)) | (7u << 21);
-		pl011 = 1; fc_why = 2;
-		return 1;
-	}
 	if (uart_kind != 1) { fc_why = 12; return 0; }
 	gpio = g; aux = a;
 	fsel1_saved = gpio[1];
@@ -429,7 +441,7 @@ static int flow_on(void)
 static void flow_off(void)
 {
 	if (!gpio) return;
-	gpio[1] = (gpio[1] & ~(7u << 21)) | (fsel1_saved & (7u << 21));
+	gpio[1] = (gpio[1] & ~(0x3Fu << 18)) | (fsel1_saved & (0x3Fu << 18));
 	if (aux) aux[0x60 / 4] = cntl_saved;
 	if (uart0) uart0[0x30 / 4] &= ~(1u << 14);
 }
@@ -489,6 +501,7 @@ int main(void)
 		tcdrain(1);
 		usleep(3000);
 	}
+	if (pl011) f.c_cflag |= CRTSCTS;              // (0.42)
 	if (tcsetattr(0, TCSANOW, &f) != 0) {
 		// (the core tries 2 Mbit/s when 3 doesn't answer)
 		cfsetispeed(&f, B2000000); cfsetospeed(&f, B2000000);
