@@ -30,7 +30,7 @@
 #define AK_STATUS   REG(0x15)   // [6:5] guest resets, [4] cmd, [3] sector req, [2] rx busy, [1] cdda req, [0] nvram dirty
 #define CDDA_DATA   REG(0x16)   // CD audio sample (left, then right)
 #define CDDA_FLUSH  REG(0x17)
-#define RING_STAT   REG(0x35)   // (0.50) [31:24] the word RAMs' longest SRAM wait (read clears), [16:0] words in the CD ring
+#define RING_STAT   REG(0x35)   // (0.51) [31:25] the word RAMs' most waiting, [24:18] the PCM's most SRAM use (/128 of ~20 ms; read clears), [16:0] words in the CD ring
 #define JOY_MASK    REG(0x19)   // [21:11] right port, [10:0] left port: hidden from the Amiga
 #define JOY_RAW     REG(0x1A)   // same layout, 1 = pressed (Minimig _joy bit order)
 #define VIDEO       REG(0x1B)   // [1:0] scanlines, [2] HDMI fit, [8:3] HDMI crop start, [9] status boxes

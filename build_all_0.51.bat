@@ -4,7 +4,7 @@ rem NEXTMegaCD (KS3): builds the core in a fresh Vivado, then copies the
 rem bitstream to any Next SD card it finds (TBBLUE.FW or \machines), into
 rem \machines\megacd (made if missing, with its core.cfg and core.nxi), and
 rem makes \megacd for the BIOS and the discs.
-rem This file is named for the version (build_all_0.50.bat now) and is renamed
+rem This file is named for the version (build_all_0.51.bat now) and is renamed
 rem with every one.
 rem It also makes a release named after the version in fw\main.c:
 rem release\NEXTMegaCD_0.15\ (the files as they go on the SD card) and
