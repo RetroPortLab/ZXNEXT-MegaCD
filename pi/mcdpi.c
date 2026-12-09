@@ -44,9 +44,9 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     13          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     14          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
-#define NSLOT     10          // decoded hunks kept (0.29: 10, was 8)
+#define NSLOT     24          // decoded hunks kept (PROTO 14: 24; 0.29: 10, was 8)
 #define AHEAD     6           // hunks read ahead of the one playing (0.29: 6, about 0.6 s of audio)
 
 static struct termios tio_saved;
@@ -117,12 +117,72 @@ static void again_if_gap(void)
 	send_read(rd_off + rd_got, rd_len - rd_got);
 }
 
+// PROTO 14: the .chd's bytes kept in the Pi's RAM as they come: a hunk
+// read again (CD audio looping, a seek back, a hunk read ahead and dropped)
+// comes from here, not over the line, which takes ~100 KB/s at most (the
+// PL011's 32-byte FIFO: its RTS stops the core thousands of times a
+// second; 0.57's readout: Batman Returns at 27 sectors a second, the line
+// carrying twice the file it needed)
+typedef struct ce { uint32_t off, len; struct ce *next; uint8_t d[]; } ce;
+#define CBINS 8192
+static ce *cbin[CBINS];
+static size_t c_bytes, c_max;
+static volatile uint32_t c_hit, c_miss;
+static pthread_mutex_t cm = PTHREAD_MUTEX_INITIALIZER;
+static unsigned cb(uint32_t off) { return (off * 2654435761u) >> 19 & (CBINS - 1); }
+static void c_clear(void)
+{
+	pthread_mutex_lock(&cm);
+	for (int i = 0; i < CBINS; i++) while (cbin[i]) { ce *e = cbin[i]; cbin[i] = e->next; free(e); }
+	c_bytes = 0;
+	if (!c_max) {
+		// what the cache may take: the RAM free now, less 96 MB, at most 400 MB
+		FILE *f = fopen("/proc/meminfo", "r");
+		char l[128]; unsigned long kb = 0;
+		while (f && fgets(l, sizeof(l), f)) if (sscanf(l, "MemAvailable: %lu", &kb) == 1) break;
+		if (f) fclose(f);
+		size_t avail = (size_t)kb * 1024;
+		c_max = avail > (96u << 20) ? avail - (96u << 20) : 0;
+		if (c_max > (400u << 20)) c_max = 400u << 20;
+	}
+	pthread_mutex_unlock(&cm);
+}
+static int c_get(uint32_t off, uint32_t len, void *to)
+{
+	pthread_mutex_lock(&cm);
+	ce *e = cbin[cb(off)];
+	while (e && !(e->off == off && e->len >= len)) e = e->next;
+	if (e) memcpy(to, e->d, len);
+	pthread_mutex_unlock(&cm);
+	if (e) c_hit++; else c_miss++;
+	return e != 0;
+}
+static void c_put(uint32_t off, uint32_t len, const void *from)
+{
+	pthread_mutex_lock(&cm);
+	ce *x = cbin[cb(off)];
+	while (x && !(x->off == off && x->len >= len)) x = x->next;
+	if (!x && c_bytes + len + sizeof(ce) <= c_max) {
+		ce *e = malloc(sizeof(ce) + len);
+		if (!e) c_max = c_bytes;                 // (no more RAM: none more kept)
+		else {
+			e->off = off; e->len = len; memcpy(e->d, from, len);
+			unsigned b = cb(off);
+			e->next = cbin[b]; cbin[b] = e;
+			c_bytes += sizeof(ce) + len;
+		}
+	}
+	pthread_mutex_unlock(&cm);
+}
+
 static size_t link_fread(void *ptr, size_t size, size_t nmemb, core_file *f)
 {
 	(void)f;
 	uint64_t len = (uint64_t)size * nmemb;
 	if (!size || f_pos >= f_size) return 0;
 	if (f_pos + len > f_size) len = f_size - f_pos;
+	if (f_pos && c_get((uint32_t)f_pos, (uint32_t)len, ptr)) { f_pos += len; return (size_t)(len / size); }
+	uint32_t off0 = (uint32_t)f_pos;
 	pthread_mutex_lock(&mx);
 	rd_buf = ptr; rd_off = (uint32_t)f_pos; rd_len = (uint32_t)len; rd_got = 0; rd_on = 1;
 	pthread_mutex_unlock(&mx);
@@ -148,6 +208,13 @@ static size_t link_fread(void *ptr, size_t size, size_t nmemb, core_file *f)
 	uint32_t got = rd_got;
 	rd_on = 0;
 	pthread_mutex_unlock(&mx);
+	if (!off0 && got == len) {
+		// (the header, always read over the line: not the cached one's, another disc)
+		uint8_t old[128];
+		if (len <= sizeof(old) && c_get(0, (uint32_t)len, old) && memcmp(old, ptr, len)) c_clear();
+		c_hit = c_miss = 0;
+	}
+	if (got == len) c_put(off0, got, ptr);
 	f_pos += got;
 	return got / size;
 }
@@ -286,6 +353,11 @@ static int open_disc(uint32_t size)
 	pthread_mutex_lock(&mx);
 	close_disc();
 	pthread_mutex_unlock(&mx);
+	// (PROTO 14) the cache kept for the same disc opened again (a reset):
+	// one of another size, or whose header differs (link_fread), clears it
+	static uint32_t c_size;
+	if (size != c_size || !c_max) c_clear();
+	c_size = size;
 	f_size = size; f_pos = 0;
 	chd_file *c = 0;
 	chd_error e = chd_open_core_file(&link_file, CHD_OPEN_READ, 0, &c);
@@ -522,7 +594,7 @@ static void ping_reply(uint8_t *v)
 		c_tot = tot; c_idle = idle;
 	}
 	if (f) fclose(f);
-	uint32_t w[11];
+	uint32_t w[13];
 	w[0] = d_dn ? d_dsum / d_dn / 100 : 0;
 	w[1] = d_dmax / 1000;
 	w[2] = d_wmax / 1000;
@@ -534,9 +606,12 @@ static void ping_reply(uint8_t *v)
 	w[8] = d_again;
 	w[9] = d_secs * 1000 / ms;
 	w[10] = d_dn * 1000 / ms;
+	w[11] = (uint32_t)(c_bytes >> 20);                 // (PROTO 14) the cache: MB, its hits (%)
+	w[12] = c_hit + c_miss ? c_hit * 100 / (c_hit + c_miss) : 0;
+	c_hit = c_miss = 0;
 	d_rx = d_tx = d_file = d_secs = d_dn = d_dsum = d_dmax = d_wmax = 0;
 	v[0] = PROTO; v[1] = gpio != 0; v[2] = fc_why; v[3] = uart_kind; v[4] = fc_err;
-	for (int i = 0; i < 11; i++) { uint32_t x = w[i] > 65535 ? 65535 : w[i]; v[5 + 2 * i] = x & 255; v[6 + 2 * i] = x >> 8; }
+	for (int i = 0; i < 13; i++) { uint32_t x = w[i] > 65535 ? 65535 : w[i]; v[5 + 2 * i] = x & 255; v[6 + 2 * i] = x >> 8; }
 }
 
 
@@ -635,7 +710,7 @@ int main(void)
 			int len = need - 5;
 			uint8_t *p = pk + 3;
 			switch (pk[0]) {
-			case 'P': { uint8_t v[5 + 2 * 11]; ping_reply(v); send_pkt('p', v, sizeof(v)); break; }   // (0.37: and flow control; 0.41: why, which UART; PROTO 13: the figures)
+			case 'P': { uint8_t v[5 + 2 * 13]; ping_reply(v); send_pkt('p', v, sizeof(v)); break; }   // (0.37: and flow control; 0.41: why, which UART; PROTO 13: the figures)
 			case 'O': if (len >= 4) job('O', get32(p)); break;
 			case 'S':
 				if (len >= 4) {

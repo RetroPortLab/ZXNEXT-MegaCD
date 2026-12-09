@@ -10,7 +10,7 @@
 // Starting it: the Pi's serial console (115200 baud, prompt "SUP> "), as
 // .pisend and the NextPi tools do: admin mode, mcdpi copied to /tmp in
 // base64 if it isn't there yet (it stays until the Pi is switched off), then
-// run; it answers "MCDPI13 3" and both sides go to 3 Mbit/s.
+// run; it answers "MCDPI14 3" and both sides go to 3 Mbit/s.
 //
 // GPL-3.0
 #include "lib.h"
@@ -27,7 +27,7 @@
 #define GO       (1u << 20)
 #define RTS_PIN  (1u << 10)      // (read)
 #define DIV_CON  466u          // 115200
-#define PI_PROTO 13            // mcdpi's (pi/mcdpi.c PROTO): /tmp/mcdpi13, "MCDPI13"
+#define PI_PROTO 14            // mcdpi's (pi/mcdpi.c PROTO): /tmp/mcdpi14, "MCDPI14"
 // The Pi's "3 Mbit/s" is 3.000 on its PL011 UART but 2.841 on the mini UART
 // (250 MHz / 88), and "2 Mbit/s" 1.953 there: 5 % off is enough to spoil
 // long packets while a ping still gets through, which is what 0.20 did
@@ -248,7 +248,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to /tmp/mcdpi13, in base64 (one line at a
+// mcdpi.gz from the core's folder to /tmp/mcdpi14, in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -271,7 +271,7 @@ static int upload(void)
 		ok = wait_for("\n", 1000);
 	}
 	f_close(&f);
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi13 && chmod +x /tmp/mcdpi13; rm -f /tmp/m.gz\r");
+	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi14 && chmod +x /tmp/mcdpi14; rm -f /tmp/m.gz\r");
 	return ok && wait_for("SUP", 5000);
 }
 
@@ -305,15 +305,15 @@ static int start(void)
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
 		// (the command's own echo has HA''VE and NE''ED split)
-		puts_("test -x /tmp/mcdpi13 && echo HA''VE || echo NE''ED\r");
+		puts_("test -x /tmp/mcdpi14 && echo HA''VE || echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
-		puts_("/tmp/mcdpi13\r");
+		puts_("/tmp/mcdpi14\r");
 		ok = 0;
-		if (wait_for("MCDPI13 ", 5000)) {
+		if (wait_for("MCDPI14 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
 			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));
@@ -350,7 +350,7 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 // 0.57: a diagnostic readout (Console options, a .chd loaded), each second:
 // the Pi's figures from its ping's answer, and the Next's own: sectors in,
 // the file's bytes out, the bytes the Pi's RTS held back
-static uint16_t pd[11];
+static uint16_t pd[13];
 static uint32_t nd_t, nd_secs, nd_served, nd_holds, nd_r[3];
 static void diag_tick(void)
 {
@@ -365,8 +365,8 @@ static void diag_tick(void)
 }
 void pi_diag(char *a, char *b, char *c, int n)
 {
-	snprintf_(a, n, "Next %us/s file %uK/s rts %u", (unsigned)nd_r[0], (unsigned)nd_r[1], (unsigned)nd_r[2]);
-	snprintf_(b, n, "Pi %u.%u/%ums wait %u cpu %u%%", pd[0] / 10, pd[0] % 10, pd[1], pd[2], pd[3]);
+	snprintf_(a, n, "Nx %us/s f%uK rts%u $%uM %u%%", (unsigned)nd_r[0], (unsigned)nd_r[1], (unsigned)nd_r[2], pd[11], pd[12]);   // (0.58: the Pi's cache, MB and hits)
+	snprintf_(b, n, "Pi %u.%u/%ums w%u cpu%u%%", pd[0] / 10, pd[0] % 10, pd[1], pd[2], pd[3]);
 	snprintf_(c, n, "rx %uK tx %uK f%uK s%u oe%u r%u", pd[5], pd[6], pd[7], pd[9], pd[4], pd[8]);
 }
 
@@ -376,8 +376,8 @@ void pi_service(void)
 	int n = 0, k = next_pkt(&n);
 	if (k == 'x') { if (n >= 1 && pi_getb() == s_xid) { s_drain = 0; s_done = PI_CTRL & 0xFF; } skip(n - 1); }   // (0.52) all sent before it are in
 	else if (k == 'p') {                           // (0.57) the Pi's figures
-		for (int i = 0; i < n && i < 5 + 22; i++) { uint8_t b = pi_getb(); if (i >= 5) ((uint8_t *)pd)[i - 5] = b; }
-		skip(n - 27);
+		for (int i = 0; i < n && i < 5 + 26; i++) { uint8_t b = pi_getb(); if (i >= 5) ((uint8_t *)pd)[i - 5] = b; }
+		skip(n - 31);
 	}
 	else if (k) skip(n);                           // (pings' answers)
 	// (0.26: the file's pieces for up to 3 ms, not one a call: CD audio needs
