@@ -420,6 +420,14 @@ reg        ptx_hold = 0;
 reg [11:0] ptx_holds = 0;          // 0.40: bytes the Pi's RTS held back (for the menu's readout)
 reg [20:0] ptx_hc = 0;
 wire       ptx_busy = (ptx_n != 4'd0);
+// 0.56: bytes to the Pi wait in a 512-byte buffer (LUT RAM): the firmware
+// writes a piece of the .chd at once and reads the next from the SD card
+// while it goes out (it waited for each byte: the line was idle during each
+// read, ~167 KB/s of its ~290, too slow for a .chd's CD audio)
+reg  [7:0] tq [0:511];
+reg  [8:0] tq_w = 0, tq_r = 0;
+wire       tq_empty = (tq_w == tq_r);
+wire       tq_full  = (tq_w + 9'd1 == tq_r);
 wire       prx_sec  = (prx_sr == 8'hD1) | (prx_sr == 8'hA1);
 
 // ---------------------------------------------------------------- Mega CD drive link
@@ -472,6 +480,10 @@ always @(posedge clk) begin
 			ptx_n  <= ptx_n - 4'd1;
 		end
 		else ptx_c <= ptx_c + 16'd1;
+	end
+	else if (!tq_empty) begin
+		ptx_sr <= {1'b1, tq[tq_r], 1'b0}; tq_r <= tq_r + 9'd1;
+		ptx_n <= 4'd10; ptx_c <= 16'd0; ptx_hold <= 1; ptx_hc <= 0;
 	end
 	// in: the framer
 	if (prx_stb) begin
@@ -607,7 +619,8 @@ always @(posedge clk) begin
 
 	if (mem_valid & sel_io & ~io_ack & ~mem_ready & (hst == 0) & ~(~|mem_wstrb & (reg_a == 6'h18) & ~bout_v) &
 	    ~(|mem_wstrb & (reg_a == 6'h30) & (cdc_wr | cdc_n != 0 | pfr == 3'd4)) &
-	    ~(|mem_wstrb & (reg_a == 6'h33) & ptx_busy)) begin
+	    ~(|mem_wstrb & (reg_a == 6'h33) & tq_full) &
+	    ~(|mem_wstrb & (reg_a == 6'h34) & (mem_wdata[15:0] != pi_div) & (ptx_busy | ~tq_empty))) begin   // (a new speed: once all have gone)
 		if (|mem_wstrb) begin
 			case (reg_a)
 				6'h00: {io_osd, io_fpga, io_uio} <= mem_wdata[2:0];
@@ -651,7 +664,7 @@ always @(posedge clk) begin
 				6'h30: begin cdc_d <= mem_wdata[15:0]; cdc_kind <= mem_wdata[17:16]; cdc_wr <= 1; cdc_n <= 4'd8; cdc_sos <= 1; end
 				6'h31: begin stat_hi <= mem_wdata[7:0]; cdd_dm <= mem_wdata[8]; end
 				6'h32: begin cdd_stat <= {stat_hi, mem_wdata}; cdd_rec <= 1; rec_n <= 4'd8; end
-				6'h33: begin ptx_sr <= {1'b1, mem_wdata[7:0], 1'b0}; ptx_n <= 4'd10; ptx_c <= 16'd0; ptx_hold <= 1; ptx_hc <= 0; end
+				6'h33: begin tq[tq_w] <= mem_wdata[7:0]; tq_w <= tq_w + 9'd1; end
 				6'h34: begin
 				           pi_div <= mem_wdata[15:0]; pi_gate <= mem_wdata[16]; pi_raw <= mem_wdata[17];
 				           pi_flow <= mem_wdata[19]; pi_go <= mem_wdata[20];
@@ -712,7 +725,7 @@ always @(posedge clk) begin
 				           mem_rdata_io <= {23'd0, pf_r != pf_w, pfifo[pf_r]};
 				           if (pf_r != pf_w) pf_r <= pf_r + 6'd1;
 				       end
-				6'h34: mem_rdata_io <= {ptx_holds, 9'd0, prts_s[2], ptx_busy, pfr == 3'd4, pf_secs};
+				6'h34: mem_rdata_io <= {ptx_holds, 9'd0, prts_s[2], ptx_busy | ~tq_empty, pfr == 3'd4, pf_secs};
 				default: mem_rdata_io <= 32'd0;
 			endcase
 			io_ack <= 1;
