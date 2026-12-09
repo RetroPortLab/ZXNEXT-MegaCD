@@ -27,6 +27,7 @@
 #define GO       (1u << 20)
 #define RTS_PIN  (1u << 10)      // (read)
 #define DIV_CON  466u          // 115200
+#define PI_PROTO 11            // mcdpi's (pi/mcdpi.c PROTO): /tmp/mcdpi11, "MCDPI11"
 // The Pi's "3 Mbit/s" is 3.000 on its PL011 UART but 2.841 on the mini UART
 // (250 MHz / 88), and "2 Mbit/s" 1.953 there: 5 % off is enough to spoil
 // long packets while a ping still gets through, which is what 0.20 did
@@ -167,7 +168,14 @@ static int ping(uint32_t d)
 	for (int i = 0; i < 4; i++) {
 		pkt('P', 0, 0, 0, 0);
 		int n = wait_pkt('p', 30);
-		if (n >= 0) { pi_getb(); pi_fc = n >= 2 ? pi_getb() : 0; fc_why = n >= 3 ? pi_getb() : 0; fc_uart = n >= 4 ? pi_getb() : 0; skip(n - 4); return 1; }
+		if (n >= 0) {
+			// (0.52: an older mcdpi still running from before (it quits after a
+			// minute of silence) answered too, and was kept: told to quit, so
+			// this one is started; PROTO 10 didn't know 'X', and the drive
+			// waited for its answer for ever)
+			if (pi_getb() != PI_PROTO) { skip(n - 1); pkt('Q', 0, 0, 0, 0); delay_ms(50); return 0; }
+			pi_fc = n >= 2 ? pi_getb() : 0; fc_why = n >= 3 ? pi_getb() : 0; fc_uart = n >= 4 ? pi_getb() : 0; skip(n - 4); return 1;
+		}
 	}
 	return 0;
 }
