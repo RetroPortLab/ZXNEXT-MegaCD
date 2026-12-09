@@ -44,7 +44,7 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     11          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     12          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
 #define NSLOT     10          // decoded hunks kept (0.29: 10, was 8)
 #define AHEAD     6           // hunks read ahead of the one playing (0.29: 6, about 0.6 s of audio)
@@ -213,6 +213,7 @@ static void *decoder(void *arg)
 static uint8_t bcd(int v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
 
 // one sector, always sent (zeros if it can't be read)
+static int cancels;                      // (mx) 'X's seen: a sector waiting for its hunk gives up
 static void serve_sector(int32_t lba)
 {
 	static uint8_t out[1 + 2352];
@@ -226,7 +227,8 @@ static void serve_sector(int32_t lba)
 		uint32_t fr = trk[t].chd1 + (uint32_t)(lba - trk[t].start);
 		int32_t h = (int32_t)(fr / fph);
 		int s;
-		while ((s = find_slot(h)) < 0 && chd) { want = h; pthread_cond_broadcast(&cv); pthread_cond_wait(&cv, &mx); }
+		int c0 = cancels;
+		while ((s = find_slot(h)) < 0 && chd && c0 == cancels) { want = h; pthread_cond_broadcast(&cv); pthread_cond_wait(&cv, &mx); }
 		if (s >= 0) {
 			const uint8_t *src = slot[s].buf + (fr % fph) * CD_FRAME_SIZE;
 			slot[s].age = ++age_now;
@@ -363,7 +365,11 @@ static void *server(void *arg)
 static void job(int cmd, uint32_t a)
 {
 	pthread_mutex_lock(&mx);
-	if (cmd == 'X') jq_r = jq_w;                   // (those waiting dropped; the one going out finishes, then 'x')
+	if (cmd == 'X') {
+		// (those waiting dropped; the one going out finishes, at once if its
+		// hunk isn't in (zeros: the core throws it away), then 'x')
+		jq_r = jq_w; cancels++; pthread_cond_broadcast(&cv);
+	}
 	while ((jq_w + 1) % JQ == jq_r) pthread_cond_wait(&jcv, &mx);
 	jq[jq_w].cmd = cmd; jq[jq_w].arg = a;
 	jq_w = (jq_w + 1) % JQ;

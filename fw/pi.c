@@ -10,7 +10,7 @@
 // Starting it: the Pi's serial console (115200 baud, prompt "SUP> "), as
 // .pisend and the NextPi tools do: admin mode, mcdpi copied to /tmp in
 // base64 if it isn't there yet (it stays until the Pi is switched off), then
-// run; it answers "MCDPI11 3" and both sides go to 3 Mbit/s.
+// run; it answers "MCDPI12 3" and both sides go to 3 Mbit/s.
 //
 // GPL-3.0
 #include "lib.h"
@@ -27,7 +27,7 @@
 #define GO       (1u << 20)
 #define RTS_PIN  (1u << 10)      // (read)
 #define DIV_CON  466u          // 115200
-#define PI_PROTO 11            // mcdpi's (pi/mcdpi.c PROTO): /tmp/mcdpi11, "MCDPI11"
+#define PI_PROTO 12            // mcdpi's (pi/mcdpi.c PROTO): /tmp/mcdpi12, "MCDPI12"
 // The Pi's "3 Mbit/s" is 3.000 on its PL011 UART but 2.841 on the mini UART
 // (250 MHz / 88), and "2 Mbit/s" 1.953 there: 5 % off is enough to spoil
 // long packets while a ping still gets through, which is what 0.20 did
@@ -53,7 +53,7 @@ static uint8_t s_sent;               // sectors asked for (link_ok's test)
 // mcdpi to forget those queued ('X') and waits for its 'x', the gate shut,
 // before asking again.
 static int32_t s_lo = -1, s_hi, s_next;
-static uint8_t s_done, s_drain, s_xid;
+static uint8_t s_done, s_drain, s_xid, s_xtry;
 static uint32_t s_t;                 // the last sector in (or the first asked for)
 
 // ------------------------------------------------------------ bytes
@@ -245,7 +245,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to /tmp/mcdpi11, in base64 (one line at a
+// mcdpi.gz from the core's folder to /tmp/mcdpi12, in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -268,7 +268,7 @@ static int upload(void)
 		ok = wait_for("\n", 1000);
 	}
 	f_close(&f);
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi11 && chmod +x /tmp/mcdpi11; rm -f /tmp/m.gz\r");
+	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi12 && chmod +x /tmp/mcdpi12; rm -f /tmp/m.gz\r");
 	return ok && wait_for("SUP", 5000);
 }
 
@@ -302,15 +302,15 @@ static int start(void)
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
 		// (the command's own echo has HA''VE and NE''ED split)
-		puts_("test -x /tmp/mcdpi11 && echo HA''VE || echo NE''ED\r");
+		puts_("test -x /tmp/mcdpi12 && echo HA''VE || echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
-		puts_("/tmp/mcdpi11\r");
+		puts_("/tmp/mcdpi12\r");
 		ok = 0;
-		if (wait_for("MCDPI11 ", 5000)) {
+		if (wait_for("MCDPI12 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
 			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));
@@ -380,7 +380,7 @@ static void forget(void)
 	if (s_next > s_hi && !s_drain) {
 		PI_CTRL = div;                           // the gate shut: they are thrown away
 		s_xid++; pkt('X', &s_xid, 1, 0, 0);
-		s_drain = 1; s_t = millis();
+		s_drain = 1; s_xtry = 0; s_t = millis();
 	}
 	s_next = s_hi;
 }
@@ -402,9 +402,11 @@ void pi_stream(int32_t from, int32_t limit, int ask)
 {
 	track();
 	if (s_drain) {
-		// (no 'x' in 300 ms: the line's framer started again, and asked again)
-		if (millis() - s_t < 300) return;
-		PI_CTRL = div | RESTART;
+		// (no 'x' in 500 ms: asked again; the third time the line's framer
+		// started again first, in case it lost its place: 0.52 did that each
+		// time, and with a sector coming in it lost it)
+		if (millis() - s_t < 500) return;
+		if (++s_xtry >= 3) { PI_CTRL = div | RESTART; s_xtry = 0; }
 		s_xid++; pkt('X', &s_xid, 1, 0, 0);
 		s_t = millis();
 		return;
