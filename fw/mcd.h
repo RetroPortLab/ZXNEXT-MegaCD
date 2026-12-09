@@ -21,7 +21,6 @@ void mcd_reset(void);                               // the console restarts
 void mcd_poll(void);                                // often: commands, status, sectors
 int  mcd_loaded(void);
 int  mcd_is_chd(void);     // 0.30
-void mcd_stats(char *b, int n);   // 0.50: the menu's readout for a .chd
 int  mcd_tracks(void);
 
 #endif

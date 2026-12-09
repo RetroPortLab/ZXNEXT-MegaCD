@@ -75,12 +75,6 @@ static void put(uint8_t c)
 static uint32_t st_lost, st_slow, st_max;
 static uint8_t pi_fc;                // (0.37) the Pi has flow control on
 static uint8_t fc_why, fc_uart;      // (0.41) why (or why not), the Pi's UART: for the readout
-void pi_stats(char *b, int n)
-{
-	// (0.50: lost pieces, slow sectors (over 25 ms), the slowest's ms; the
-	// flow control's p f u h dropped: it works)
-	snprintf_(b, n, "L%u S%u M%u", (unsigned)st_lost, (unsigned)st_slow, (unsigned)st_max);
-}
 static void puts_(const char *s) { while (*s) put((uint8_t)*s++); }
 
 static int getb_t(uint32_t ms)
@@ -347,38 +341,10 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 	return n;
 }
 
-// 0.57: a diagnostic readout (Console options, a .chd loaded), each second:
-// the Pi's figures from its ping's answer, and the Next's own: sectors in,
-// the file's bytes out, the bytes the Pi's RTS held back
-static uint16_t pd[13];
-static uint32_t nd_t, nd_secs, nd_served, nd_holds, nd_r[3];
-static void diag_tick(void)
-{
-	if (millis() - nd_t < 1000) return;
-	uint32_t ms = millis() - nd_t, c = PI_CTRL;
-	nd_t = millis();
-	nd_r[0] = (uint32_t)(s_hi - nd_secs) * 1000 / ms;           // (s_hi: sectors in, as counted)
-	nd_r[1] = (served - nd_served) * 1000 / ms / 1024;
-	nd_r[2] = ((c >> 20) - nd_holds) & 0xFFF;
-	nd_secs = s_hi; nd_served = served; nd_holds = c >> 20;
-	pkt('P', 0, 0, 0, 0);
-}
-void pi_diag(char *a, char *b, char *c, int n)
-{
-	snprintf_(a, n, "Nx %us/s f%uK rts%u $%uM %u%%", (unsigned)nd_r[0], (unsigned)nd_r[1], (unsigned)nd_r[2], pd[11], pd[12]);   // (0.58: the Pi's cache, MB and hits)
-	snprintf_(b, n, "Pi %u.%u/%ums w%u cpu%u%%", pd[0] / 10, pd[0] % 10, pd[1], pd[2], pd[3]);
-	snprintf_(c, n, "rx %uK tx %uK f%uK s%u oe%u r%u", pd[5], pd[6], pd[7], pd[9], pd[4], pd[8]);
-}
-
 void pi_service(void)
 {
-	diag_tick();
 	int n = 0, k = next_pkt(&n);
 	if (k == 'x') { if (n >= 1 && pi_getb() == s_xid) { s_drain = 0; s_done = PI_CTRL & 0xFF; } skip(n - 1); }   // (0.52) all sent before it are in
-	else if (k == 'p') {                           // (0.57) the Pi's figures
-		for (int i = 0; i < n && i < 5 + 26; i++) { uint8_t b = pi_getb(); if (i >= 5) ((uint8_t *)pd)[i - 5] = b; }
-		skip(n - 31);
-	}
 	else if (k) skip(n);                           // (pings' answers)
 	// (0.26: the file's pieces for up to 3 ms, not one a call: CD audio needs
 	// ~110 KB/s of the .chd)

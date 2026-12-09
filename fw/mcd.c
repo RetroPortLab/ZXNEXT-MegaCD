@@ -41,7 +41,7 @@ typedef struct {
 	uint8_t file;           // which FILE line of the .cue (0 the first)
 } track_t;
 
-#define MAX_TRACKS 58       // (0.57: 58, for the diagnostic readout; 0.48: 99 again, the sector buffer shared; 0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
+#define MAX_TRACKS 99       // (0.59: 99 again, the readouts gone; 0.57: 58, for the diagnostic readout; 0.48: 99 again, the sector buffer shared; 0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
 static track_t trk[MAX_TRACKS + 1];
 static int ntrk;                 // toc.last
 static int32_t toc_end;
@@ -71,12 +71,7 @@ static uint8_t late;               // 0.47: the tick's .chd sector wasn't in
 // chd_fill), and let out one a tick: 3 flush and data mode, 6 a sector out,
 // 1 flush (audio mode)
 static uint8_t d_on;
-// 0.50: the menu's readout: data ticks that waited, the CD audio ring run
-// dry, its lowest (sectors, once it had filled); 0.51: the most of the time
-// the word RAMs waited for the SRAM, and the PCM's share of it (%, ~20 ms)
-static uint32_t m_late, m_dry;
-static uint8_t m_rmin = 99, m_full, m_isdry, m_wmax, m_pmax;
-static void d_off(void) { CDDA_FLUSH = 1; d_on = 0; m_full = 0; pi_drop(); }
+static void d_off(void) { CDDA_FLUSH = 1; d_on = 0; pi_drop(); }
 static void d_start(void) { d_off(); CDDA_FLUSH = 3; d_on = 1; }
 
 #define secbuf scratch      // (0.48: lib.c's, 2352 bytes: each use is over before main's next)
@@ -254,7 +249,7 @@ static int load_cue(const char **why)
 
 int mcd_load(const char *cue, const char **why)
 {
-	m_late = m_dry = 0; m_rmin = 99; m_wmax = m_pmax = 0;
+
 	char *p = pathbuf;
 	UINT n;
 	mcd_unload();
@@ -555,7 +550,7 @@ static int chd_play(void)
 		return pi_have(lba);
 	}
 	if (!d_on) d_start();
-	if (!pi_have(lba)) { m_late++; return 0; }
+	if (!pi_have(lba)) return 0;
 	CDDA_FLUSH = 6;                                  // (it goes out of the ring to the CD controller)
 	return 1;
 }
@@ -619,31 +614,6 @@ static void update(void)
 	}
 }
 
-void mcd_stats(char *b, int n)
-{
-	*b = 0;
-	if (is_chd) { pi_stats(b, n); int l = strlen(b); snprintf_(b + l, n - l, " T%u U%u R%u ", (unsigned)m_late, (unsigned)m_dry, (unsigned)m_rmin); }
-	int l = strlen(b);
-	snprintf_(b + l, n - l, "W%u P%u", (unsigned)(m_wmax * 25u >> 5), (unsigned)(m_pmax * 25u >> 5));
-}
-
-// (0.50) the readout's ring and SRAM figures, each poll
-static void stats_poll(void)
-{
-	uint32_t r = RING_STAT;
-	uint8_t w = r >> 25, p = (r >> 18) & 0x7F;
-	if (w > m_wmax) m_wmax = w;
-	if (p > m_pmax) m_pmax = p;
-	if (!is_chd || d_on || is_data || status != CD_STAT_PLAY || latency) return;
-	uint32_t secs = (r & 0x1FFFF) / 1176;
-	if (secs >= 20) m_full = 1;
-	if (!m_full) return;
-	if (secs < m_rmin) m_rmin = secs;
-	if (!(r & 0x1FFFF)) { if (!m_isdry) m_dry++; m_isdry = 1; }
-	else m_isdry = 0;
-}
-
-
 // Main_MiSTer's mcd_poll: the command at once, its status (and a sector) on
 // the next tick; ticks every 13 or 14 ms (75 a second), every 10 ms while
 // CD audio plays so its buffer stays full
@@ -654,7 +624,6 @@ void mcd_poll(void)
 	uint32_t in = CDD_IN;
 	cdda_room = (in >> 29) & 1;
 	if (is_chd) { pi_service(); chd_fill(); }
-	stats_poll();
 	if (in & (3u << 30)) {
 		uint32_t lo = CDD_CMD;
 		if (in & (1u << 30)) {
