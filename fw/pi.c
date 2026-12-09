@@ -10,7 +10,7 @@
 // Starting it: the Pi's serial console (115200 baud, prompt "SUP> "), as
 // .pisend and the NextPi tools do: admin mode, mcdpi copied to /tmp in
 // base64 if it isn't there yet (it stays until the Pi is switched off), then
-// run; it answers "MCDPI10 3" and both sides go to 3 Mbit/s.
+// run; it answers "MCDPI11 3" and both sides go to 3 Mbit/s.
 //
 // GPL-3.0
 #include "lib.h"
@@ -43,9 +43,17 @@ static uint8_t up;
 static uint32_t rd_off, rd_len;      // the Pi's read still to answer
 static uint32_t served;              // bytes of the file sent (0.24: shown if the open fails)
 static uint32_t last_tx;
-static uint8_t s_sent, s_on;         // sectors asked for; the last one is wanted
-static int32_t s_lba;
-static uint32_t s_t;
+static uint8_t s_sent;               // sectors asked for (link_ok's test)
+// 0.52: a stream of consecutive sectors, two asked for ahead (mcdpi
+// queues them and sends them back to back: one at a time, the line stood
+// idle between them and CD audio only just kept up: 0.51's U459 R0).
+// Those from s_lo to s_hi are in (the FPGA's count of sectors done,
+// PI_CTRL [7:0], read as it goes), up to s_next asked for.  A drop asks
+// mcdpi to forget those queued ('X') and waits for its 'x', the gate shut,
+// before asking again.
+static int32_t s_lo = -1, s_hi, s_next;
+static uint8_t s_done, s_drain, s_xid;
+static uint32_t s_t;                 // the last sector in (or the first asked for)
 
 // ------------------------------------------------------------ bytes
 // A pause after each byte, found as it goes: the Pi's UART has a small FIFO
@@ -229,7 +237,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to /tmp/mcdpi10, in base64 (one line at a
+// mcdpi.gz from the core's folder to /tmp/mcdpi11, in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -252,7 +260,7 @@ static int upload(void)
 		ok = wait_for("\n", 1000);
 	}
 	f_close(&f);
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi10 && chmod +x /tmp/mcdpi10; rm -f /tmp/m.gz\r");
+	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi11 && chmod +x /tmp/mcdpi11; rm -f /tmp/m.gz\r");
 	return ok && wait_for("SUP", 5000);
 }
 
@@ -286,15 +294,15 @@ static int start(void)
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
 		// (the command's own echo has HA''VE and NE''ED split)
-		puts_("test -x /tmp/mcdpi10 && echo HA''VE || echo NE''ED\r");
+		puts_("test -x /tmp/mcdpi11 && echo HA''VE || echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
-		puts_("/tmp/mcdpi10\r");
+		puts_("/tmp/mcdpi11\r");
 		ok = 0;
-		if (wait_for("MCDPI10 ", 5000)) {
+		if (wait_for("MCDPI11 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
 			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));
@@ -331,49 +339,82 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 void pi_service(void)
 {
 	int n = 0, k = next_pkt(&n);
-	if (k) skip(n);                                // (pings' answers)
+	if (k == 'x') { if (n >= 1 && pi_getb() == s_xid) { s_drain = 0; s_done = PI_CTRL & 0xFF; } skip(n - 1); }   // (0.52) all sent before it are in
+	else if (k) skip(n);                           // (pings' answers)
 	// (0.26: the file's pieces for up to 3 ms, not one a call: CD audio needs
 	// ~110 KB/s of the .chd)
 	// (0.43: more than one only while a sector is on its way: when one is in,
 	// or none is asked for, back to the drive at once, so the next is asked
 	// for without waiting behind the file's bytes, which the Pi's flow
 	// control now holds back as it needs)
-	for (uint32_t t = millis(); rd_len && millis() - t < 4; ) { serve(); if (pi_state()) break; }
+	for (uint32_t t = millis(), d = PI_CTRL & 0xFF; rd_len && millis() - t < 4; ) { serve(); if ((PI_CTRL & 0xFF) != d) break; }
 	if (millis() - last_tx > 20000) pkt('P', 0, 0, 0, 0);   // (mcdpi gives the console back after a minute of silence)
+}
+
+// (0.52) the sectors in since the last look
+static void track(void)
+{
+	uint8_t d = PI_CTRL & 0xFF;
+	uint8_t n = d - s_done;
+	if (!n) return;
+	s_done = d;
+	if (s_drain) return;
+	s_hi += n;
+	uint32_t ms = millis() - s_t;               // (for the menu's readout)
+	if (ms > 25) st_slow++;
+	if (ms > st_max) st_max = ms;
+	s_t = millis();
+}
+
+// those asked for and still to come: not wanted
+static void forget(void)
+{
+	if (s_next > s_hi && !s_drain) {
+		PI_CTRL = div;                           // the gate shut: they are thrown away
+		s_xid++; pkt('X', &s_xid, 1, 0, 0);
+		s_drain = 1; s_t = millis();
+	}
+	s_next = s_hi;
 }
 
 void pi_drop(void)
 {
-	if (s_on) PI_CTRL = div;                     // the gate shut: it is thrown away
-	s_on = 0;
+	track();
+	forget();
+	s_lo = -1;
 }
 
-// 0.27: 1 the sector asked for is here, 2 none is asked for or on its way
-int pi_state(void)
+int pi_have(int32_t lba)
 {
-	if ((uint8_t)s_sent != (uint8_t)(PI_CTRL & 0xFF)) return 0;
-	return s_on ? 1 : 2;
+	track();
+	return s_lo >= 0 && lba >= s_lo && lba < s_hi;
 }
 
-int pi_sector(int32_t lba, int ask)
+void pi_stream(int32_t from, int32_t limit, int ask)
 {
-	uint8_t done = PI_CTRL & 0xFF;
-	if (s_sent != done) {
-		// on its way; a second without it: lost, start again
-		if (millis() - s_t > 1000) { PI_CTRL = div | RESTART; s_sent = done; s_on = 0; }
-		return 0;
+	track();
+	if (s_drain) {
+		// (no 'x' in 300 ms: the line's framer started again, and asked again)
+		if (millis() - s_t < 300) return;
+		PI_CTRL = div | RESTART;
+		s_xid++; pkt('X', &s_xid, 1, 0, 0);
+		s_t = millis();
+		return;
 	}
-	if (s_on && s_lba == lba) {
-		uint32_t ms = millis() - s_t;               // (0.30: for the menu's readout)
-		if (ms > 25) st_slow++;
-		if (ms > st_max) st_max = ms;
-		s_on = 0; return 1;
+	if (s_lo < 0 || from < s_lo || from > s_hi) {
+		pi_drop();
+		s_lo = s_hi = s_next = from;
+		if (s_drain) return;
 	}
-	s_on = 0;
-	if (ask) {
+	// one not here after a second: lost; those after it again
+	if (s_next > s_hi && millis() - s_t > 1000) { forget(); return; }
+	while (ask && s_next - s_hi < 2 && s_next < limit) {
+		if (s_next == s_hi) s_t = millis();
 		PI_CTRL = div | GATE;
-		s_on = 1; s_lba = lba; s_sent++; s_t = millis();
-		pkt32('S', (uint32_t)lba);
+		uint8_t cont = s_next > s_lo;              // (mcdpi sends one before it too, if that was lost)
+		pkt('S', (const uint8_t *)&s_next, 4, &cont, 1);
+		s_next++;
 	}
-	return 0;
 }
+
+int32_t pi_next(void) { return s_next; }

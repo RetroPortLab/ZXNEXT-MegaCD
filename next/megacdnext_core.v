@@ -542,7 +542,7 @@ reg   [1:0] crd_n = 0;                 // words of the pair read
 reg   [2:0] co_st = 0;                 // out: 0 idle, 1 read pair, 2..5 strobe L / gap / R / gap (8 clocks each: the CD controller samples on its clock enable)
 reg  [15:0] cr_word = 0;               // to the MCD's CD audio (its own data port: rtl/MCD/MCD.vhd)
 reg         cr_strobe = 0;
-assign cdda_ready = (cr_cnt + 17'd16) <= (17'd65536 - 17'd1176);
+assign cdda_ready = (cr_cnt + 17'd16) <= (17'd65536 - 17'd2352);   // (0.52: room for two: the firmware has two asked for at once)
 wire  [3:0] ci_n = ci_wp - ci_rp;
 
 MCD MCD

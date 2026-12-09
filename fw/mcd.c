@@ -67,18 +67,17 @@ static uint8_t comm[10];
 static uint8_t has_command;
 static uint8_t cdda_room;
 static uint8_t late;               // 0.47: the tick's .chd sector wasn't in
-// 0.48: a .chd's data sectors asked for ahead into the core's ring (d_ask the
-// next to ask for, d_in those in it the drive hasn't reached), and let out
-// one a tick: 3 flush and data mode, 6 a sector out, 1 flush (audio mode)
-static uint8_t d_on, d_in;
+// 0.48: a .chd's data sectors asked for ahead into the core's ring (see
+// chd_fill), and let out one a tick: 3 flush and data mode, 6 a sector out,
+// 1 flush (audio mode)
+static uint8_t d_on;
 // 0.50: the menu's readout: data ticks that waited, the CD audio ring run
 // dry, its lowest (sectors, once it had filled); 0.51: the most of the time
 // the word RAMs waited for the SRAM, and the PCM's share of it (%, ~20 ms)
 static uint32_t m_late, m_dry;
 static uint8_t m_rmin = 99, m_full, m_isdry, m_wmax, m_pmax;
-static int32_t d_ask;
 static void d_off(void) { CDDA_FLUSH = 1; d_on = 0; m_full = 0; pi_drop(); }
-static void d_start(void) { d_off(); CDDA_FLUSH = 3; d_on = 1; d_in = 0; d_ask = lba; }
+static void d_start(void) { d_off(); CDDA_FLUSH = 3; d_on = 1; }
 
 #define secbuf scratch      // (0.48: lib.c's, 2352 bytes: each use is over before main's next)
 
@@ -539,7 +538,7 @@ static void sector_audio(void)
 }
 
 // 0.20, CHD: lba's sector from the Pi (1 = it has gone to the CD controller;
-// it was asked for a tick ago, see chd_ahead), or silence for an audio
+// asked for ahead, see chd_fill), or silence for an audio
 // track's pregap
 static int chd_play(void)
 {
@@ -552,31 +551,22 @@ static int chd_play(void)
 	if (audio) {
 		if (d_on) d_off();
 		is_data = 0;
-		return pi_sector(lba, cdda_room);
+		pi_stream(lba, trk[idx].end, cdda_room);
+		return pi_have(lba);
 	}
 	if (!d_on) d_start();
-	if (!d_in) { m_late++; return 0; }
-	CDDA_FLUSH = 6; d_in--;
+	if (!pi_have(lba)) { m_late++; return 0; }
+	CDDA_FLUSH = 6;                                  // (it goes out of the ring to the CD controller)
 	return 1;
 }
 
-// (0.48) the data sectors ahead: the next asked for as each comes in
-static void d_fill(void)
+// (0.52) the sectors ahead, each poll: audio while its ring has room (they
+// go in as they come), a data track's up to 40 ahead of the drive (0.48)
+static void chd_fill(void)
 {
-	for (int k = 0; k < 2; k++) {
-		if (!pi_sector(d_ask, cdda_room && d_in < 40 && d_ask < trk[idx].end)) return;
-		d_in++; d_ask++;
-	}
-}
-
-// ask for the next sector now, so it is there by the next tick (audio only
-// when its buffer has room for it: it goes in as it comes)
-static void chd_ahead(void)
-{
-	if (status != CD_STAT_PLAY || idx >= ntrk || d_on) return;
-	int audio = !trk[idx].type;
-	if (audio && (lba < trk[idx].start || !cdda_room)) return;
-	pi_sector(lba, 1);
+	if (!is_chd || status != CD_STAT_PLAY || idx >= ntrk) return;
+	if (d_on) pi_stream(lba, trk[idx].end, cdda_room && pi_next() - lba < 40);
+	else if (!trk[idx].type && !latency && lba >= trk[idx].start) pi_stream(lba, trk[idx].end, cdda_room);
 }
 
 static void update(void)
@@ -609,7 +599,7 @@ static void update(void)
 			if (!is_chd && idx < ntrk && !trk[idx].type && open_audio(trk[idx].file))
 				f_lseek(&faud, (FSIZE_t)trk[idx].start * 2352 - trk[idx].offset);
 		}
-		if (is_chd) chd_ahead();
+		chd_fill();
 	}
 	else if (status == 3) {           // scan
 		lba += scan_off;
@@ -663,7 +653,7 @@ void mcd_poll(void)
 	static uint8_t adj;
 	uint32_t in = CDD_IN;
 	cdda_room = (in >> 29) & 1;
-	if (is_chd) { pi_service(); if (d_on) d_fill(); }
+	if (is_chd) { pi_service(); chd_fill(); }
 	stats_poll();
 	if (in & (3u << 30)) {
 		uint32_t lo = CDD_CMD;
@@ -687,10 +677,8 @@ void mcd_poll(void)
 	// fell behind for good, as each late sector cost a whole tick)
 	int chd_play = is_chd && status == CD_STAT_PLAY && latency == 0;
 	if (chd_play) {
-		int st = pi_state();
-		if (d_on) { if (late && d_in) next = now; }
-		else if (st == 1 && (late || !is_data)) next = now;
-		else if (!is_data && st == 2 && cdda_room) next = now;
+		if (pi_have(lba)) { if (late || !is_data) next = now; }
+		else if (!is_data && idx < ntrk && lba < trk[idx].start && cdda_room) next = now;   // (a pregap's silence)
 	}
 	if ((int32_t)(now - next) < 0) return;
 	if (has_command) { send_status(); has_command = 0; }

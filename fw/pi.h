@@ -16,8 +16,12 @@ void pi_service(void);
 // lba's sector: 1 = it has gone to the CD controller; 0 = not yet (asked for
 // now if ask and nothing is on its way)
 void pi_stats(char *b, int n);   // 0.30: the menu's readout
-int  pi_state(void);     // 0.27: 1 the sector asked for is here, 2 none asked for, 0 on its way
-int  pi_sector(int32_t lba, int ask);
-void pi_drop(void);     // a sector on its way is not wanted (a seek, a pause)
+// 0.52: a stream of sectors from 'from' on (those before limit; two asked
+// for ahead while ask); pi_have: lba's has come (gone to the CD audio, or
+// the ring); pi_drop: those on their way not wanted (a seek, a pause)
+void pi_stream(int32_t from, int32_t limit, int ask);
+int  pi_have(int32_t lba);
+int32_t pi_next(void);
+void pi_drop(void);
 
 #endif

@@ -11,7 +11,12 @@
 // Core -> Pi:  5A cmd len(2) payload sum(2)   (sum: 16-bit sum of cmd..payload)
 //   'P'  ping                          -> 'p' [protocol] [1: flow control on]
 //   'O'  open: u32 file size           -> 'T' toc, or 'E' [code]
-//   'S'  sector: u32 lba               -> one sector packet (D1/A1), always
+//   'S'  sector: u32 lba [u8 1: the stream's next] -> one sector packet (D1/A1), always
+//        (PROTO 11: queued, so the core can ask for the next before this one
+//        has come: they go back to back)
+//   'X'  u8 id: the queued sectors not wanted -> 'x' id, after the one going out
+//        (a stream's requests come in order: one missing, lost on the line,
+//        is sent too when the next comes, so the core's count stays right)
 //   'F'  file data: u32 offset, bytes  (answers 'R')
 //   'Q'  quit (the console comes back)
 // Pi -> core:  type len(2) payload, except sector packets: D1 (data) or A1
@@ -39,7 +44,7 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     10          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     11          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
 #define NSLOT     10          // decoded hunks kept (0.29: 10, was 8)
 #define AHEAD     6           // hunks read ahead of the one playing (0.29: 6, about 0.6 s of audio)
@@ -316,19 +321,24 @@ static int open_disc(uint32_t size)
 }
 
 // ------------------------------------------------------------ jobs (open, sectors): one at a time
-static int job_cmd;
-static uint32_t job_arg;
-static int job_on;
+// (PROTO 11: a queue, so a sector asked for while one goes out waits its turn
+// instead of holding up the reader; 'X' empties it)
+#define JQ 8
+static struct { int cmd; uint32_t arg; } jq[JQ];
+static int jq_r, jq_w;
 static pthread_cond_t jcv = PTHREAD_COND_INITIALIZER;
+static int32_t s_expect = -1;           // the next sector of the stream (the reader's)
 
 static void *server(void *arg)
 {
 	(void)arg;
 	for (;;) {
 		pthread_mutex_lock(&mx);
-		while (!job_on) pthread_cond_wait(&jcv, &mx);
-		int cmd = job_cmd;
-		uint32_t a = job_arg;
+		while (jq_r == jq_w) pthread_cond_wait(&jcv, &mx);
+		int cmd = jq[jq_r].cmd;
+		uint32_t a = jq[jq_r].arg;
+		jq_r = (jq_r + 1) % JQ;
+		pthread_cond_broadcast(&jcv);
 		pthread_mutex_unlock(&mx);
 		if (cmd == 'O') {
 			int e = open_disc(a);
@@ -344,11 +354,8 @@ static void *server(void *arg)
 				send_pkt('T', p, (uint16_t)(1 + ntrk * 9));
 			}
 		}
+		else if (cmd == 'X') { uint8_t id = (uint8_t)a; send_pkt('x', &id, 1); }
 		else serve_sector((int32_t)a);
-		pthread_mutex_lock(&mx);
-		job_on = 0;
-		pthread_cond_broadcast(&jcv);
-		pthread_mutex_unlock(&mx);
 	}
 	return 0;
 }
@@ -356,8 +363,10 @@ static void *server(void *arg)
 static void job(int cmd, uint32_t a)
 {
 	pthread_mutex_lock(&mx);
-	while (job_on) pthread_cond_wait(&jcv, &mx);    // (the core sends one at a time)
-	job_cmd = cmd; job_arg = a; job_on = 1;
+	if (cmd == 'X') jq_r = jq_w;                   // (those waiting dropped; the one going out finishes, then 'x')
+	while ((jq_w + 1) % JQ == jq_r) pthread_cond_wait(&jcv, &mx);
+	jq[jq_w].cmd = cmd; jq[jq_w].arg = a;
+	jq_w = (jq_w + 1) % JQ;
 	pthread_cond_broadcast(&jcv);
 	pthread_mutex_unlock(&mx);
 }
@@ -560,7 +569,17 @@ int main(void)
 			switch (pk[0]) {
 			case 'P': { uint8_t v[5] = { PROTO, gpio != 0, fc_why, uart_kind, fc_err }; send_pkt('p', v, 5); break; }   // (0.37: and flow control; 0.41: why, which UART)
 			case 'O': if (len >= 4) job('O', get32(p)); break;
-			case 'S': if (len >= 4) job('S', get32(p)); break;
+			case 'S':
+				if (len >= 4) {
+					int32_t l = (int32_t)get32(p);
+					// (PROTO 11) one before it lost: sent too
+					if (len >= 5 && p[4] && s_expect >= 0 && l > s_expect && l - s_expect <= 4)   // ([4] 1: it follows the last)
+						for (int32_t k = s_expect; k < l; k++) job('S', (uint32_t)k);
+					job('S', (uint32_t)l);
+					s_expect = l + 1;
+				}
+				break;
+			case 'X': s_expect = -1; job('X', len >= 1 ? p[0] : 0); break;
 			case 'Q': restore(); return 0;
 			case 'F':
 				if (len >= 4) {
