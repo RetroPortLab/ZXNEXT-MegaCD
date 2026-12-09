@@ -52,7 +52,8 @@ static uint8_t s_sent;               // sectors asked for (link_ok's test)
 // PI_CTRL [7:0], read as it goes), up to s_next asked for.  A drop asks
 // mcdpi to forget those queued ('X') and waits for its 'x', the gate shut,
 // before asking again.
-static int32_t s_lo = -1, s_hi, s_next;
+static int32_t s_lo, s_hi, s_next;
+static uint8_t s_on;                 // (0.55) a stream (not s_lo < 0: a disc's reads start at -2, the lead-in)
 static uint8_t s_done, s_drain, s_xid, s_xtry;
 static uint32_t s_t;                 // the last sector in (or the first asked for)
 
@@ -355,7 +356,13 @@ void pi_service(void)
 	// or none is asked for, back to the drive at once, so the next is asked
 	// for without waiting behind the file's bytes, which the Pi's flow
 	// control now holds back as it needs)
-	for (uint32_t t = millis(), d = PI_CTRL & 0xFF; rd_len && millis() - t < 4; ) { serve(); if ((PI_CTRL & 0xFF) != d) break; }
+	// (0.55: and with none on its way, one piece only: 0.52-0.54 went on for
+	// 4 ms whenever no sector came, so while the Pi read ahead the drive's
+	// status went late and the BIOS gave up ("checking disc"))
+	for (uint32_t t = millis(), d = PI_CTRL & 0xFF; rd_len && millis() - t < 4; ) {
+		serve();
+		if ((PI_CTRL & 0xFF) != d || s_next <= s_hi || s_drain) break;
+	}
 	if (millis() - last_tx > 20000) pkt('P', 0, 0, 0, 0);   // (mcdpi gives the console back after a minute of silence)
 }
 
@@ -389,13 +396,13 @@ void pi_drop(void)
 {
 	track();
 	forget();
-	s_lo = -1;
+	s_on = 0;
 }
 
 int pi_have(int32_t lba)
 {
 	track();
-	return s_lo >= 0 && lba >= s_lo && lba < s_hi;
+	return s_on && lba >= s_lo && lba < s_hi;
 }
 
 void pi_stream(int32_t from, int32_t limit, int ask)
@@ -411,9 +418,9 @@ void pi_stream(int32_t from, int32_t limit, int ask)
 		s_t = millis();
 		return;
 	}
-	if (s_lo < 0 || from < s_lo || from > s_hi) {
+	if (!s_on || from < s_lo || from > s_hi) {
 		pi_drop();
-		s_lo = s_hi = s_next = from;
+		s_lo = s_hi = s_next = from; s_on = 1;
 		if (s_drain) return;
 	}
 	// one not here after a second: lost; those after it again
