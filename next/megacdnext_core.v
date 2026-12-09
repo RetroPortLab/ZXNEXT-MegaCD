@@ -272,6 +272,14 @@ always @(posedge clk_sys) cart_cfg <= `SIM_CART;
 always @(posedge clk_sys) cart_cfg <= cart_cfg_h;
 `endif
 wire        cart_mode = cart_cfg[23];
+// 0.60: a cartridge's save RAM (the header's "RA"): [22] it has one, [21] the
+// ROM is 2 MB or less, so it is always at 200000; else it is there while
+// 0xA130F1's bit 0 is set (the game switches it, as on bigger cartridges).
+// 64 KB of address, a word to each word, kept at SRAM W_SRM (the top of the
+// PRG-RAM: a cartridge runs without the Mega CD's programs)
+reg         srm_bank = 0;
+reg         time_d = 1;
+wire        srm_en = cart_mode & cart_cfg[22] & (cart_cfg[21] | srm_bank);
 wire  [8:0] cart_mask = cart_cfg[8:0];
 
 reg  [3:0] run_s = 0;
@@ -298,6 +306,7 @@ wire [15:0] GEN_VDI, GEN_VDO;
 wire        GEN_RNW, GEN_LDS_N, GEN_UDS_N, GEN_AS_N, GEN_DTACK_N, GEN_ASEL_N, GEN_VCLK_CE;
 wire        GEN_CE0_N, GEN_RAS2_N, EXT_ROM_N, EXT_FDC_N, GEN_WRL_N, GEN_WRH_N, GEN_OE_N;
 wire        GEN_RAM_CE_N;
+wire        gen_time_n;               // (0.60) an access to A130xx (the cartridge's register)
 wire [15:0] GEN_AUDL, GEN_AUDR;
 wire        GEN_CE;
 wire  [1:0] resolution;
@@ -334,7 +343,7 @@ gen gen
 	.WRH_N     (GEN_WRH_N),
 	.OE_N      (GEN_OE_N),
 
-	.TIME_N    (),
+	.TIME_N    (gen_time_n),
 	.TIME_DI   (16'hFFFF),
 
 	.LOADING   (cold & ~rst_n),       // clears the video RAM
@@ -436,6 +445,7 @@ CART CART
 	.CLK      (clk_sys),
 	.ENABLE   (1'b1),
 	.ROM_MODE (cart_mode),
+	.SRAM_EN  (srm_en),
 	.RAM_ID   ((cfg[27] & ~cart_mode) ? 8'd4 : 8'd255),   // 4: 128 KB (0.12)
 	.VA       (GEN_VA),
 	.VDI      (GEN_VDO),
@@ -669,7 +679,8 @@ assign hbrm_q = hbrm_q_r;
 // Fixed priority: the PCM's few, time-critical accesses first, then the
 // Mega Drive's bus, the sub CPU, the word RAM, the control CPU.
 localparam [20:0] W_BIOS = 21'h000000, W_WORK = 21'h010000, W_PCM = 21'h018000, W_WR0 = 21'h020000,
-                  W_WR1  = 21'h030000, W_PRG  = 21'h040000, W_CART = 21'h080000;
+                  W_WR1  = 21'h030000, W_PRG  = 21'h040000, W_CART = 21'h080000,
+                  W_SRM  = 21'h078000;   // (0.60) a cartridge's save RAM: the PRG-RAM's last 64 KB
 
 // the request edges (sdram.sv's scheme: a strobe that rose and is not yet taken)
 wire md_rd  = (~GEN_RAM_CE_N | ~MCD_ROM_CE_N | ~CART_ROM_CE_N | ~CART_RAM_CE_N) & ~GEN_OE_N;
@@ -723,6 +734,10 @@ always @(posedge clk_sys) begin
 	wr0_ack <= 0;
 	wr1_ack <= 0;
 	if (brm_dirty_clr) rcart_dirty <= 0;
+	// (0.60) 0xA130F1 written: bit 0, the save RAM in place of the ROM at 200000
+	time_d <= gen_time_n;
+	if (!gen_time_n && time_d && !GEN_RNW && !GEN_LDS_N && GEN_VA[7:1] == 7'h78) srm_bank <= GEN_VDO[0];
+	if (!rst_n) srm_bank <= 0;
 	tst_s <= {tst_s[0], tst_req_t};
 	if (tst_s[1] ^ tst_s[0]) tst_busy <= 1;
 
@@ -808,7 +823,7 @@ always @(posedge clk_sys) begin
 			who <= C_MD; md_taken <= 1; md_bsy <= 1;
 			sram_a <= !GEN_RAM_CE_N  ? W_WORK + GEN_VA[15:1] :
 			          !CART_ROM_CE_N ? W_CART + CART_VA :
-			          !CART_RAM_CE_N ? W_CART + GEN_VA[17:1] :      // the backup RAM cartridge
+			          !CART_RAM_CE_N ? (cart_mode ? W_SRM + {6'd0, GEN_VA[15:1]} : W_CART + GEN_VA[17:1]) :   // a cartridge's save RAM (0.60), the backup RAM cartridge
 			                           W_BIOS + GEN_VA[16:1];
 			if (md_rd) begin sram_oe_n <= 0; st <= S_RD1; end
 			else begin

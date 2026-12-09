@@ -13,7 +13,7 @@
 #include "mcd.h"
 #include "pi.h"
 
-#define VERSION "NEXTMegaCD 0.59"
+#define VERSION "NEXTMegaCD 0.60"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -46,6 +46,7 @@
 #define WORK_ADDR   0x020000u
 #define CART_ADDR   0x100000u   // a Mega Drive cartridge's ROM
 #define CART_MAX    0x300000u   // 3 MB
+#define SRM_ADDR    0x0F0000u   // (0.60) a cartridge's save RAM: 64 KB, 200000 on as the 68000 sees it
 #define CART_CFG    REG(0x29)   // [23] cartridge in, [8:0] address mask bits 21:13
 
 static FATFS fs[2];
@@ -284,6 +285,7 @@ static void rcart_save(void)
 	f_close(&f);
 }
 
+static void srm_save(void);
 static void brm_poll(void)
 {
 	static uint32_t next, last_write;
@@ -296,6 +298,7 @@ static void brm_poll(void)
 	else if ((pending || rpending) && now - last_write > 1500) {
 		if (pending) brm_save();
 		if (rpending && ramcart && !cart_in) rcart_save();
+		if (rpending && cart_in) srm_save();   // (0.60) a cartridge's save RAM
 		pending = rpending = 0;
 	}
 }
@@ -347,7 +350,39 @@ static int bios_load(const char *dir)
 
 // ------------------------------------------------------------ cartridge
 // A Mega Drive cartridge file (.md, .gen: plain big-endian dumps) into the
-// SRAM; up to 3 MB, no mappers, no cartridge save RAM.  Its header says
+// SRAM; up to 3 MB, no mappers.  0.60: its save RAM (the header's "RA" at
+// 0x1B0, its start and end at 0x1B4 and 0x1B8) is kept next to it, the
+// name's ending .srm, as the 68000 sees it from 200000 (a game's odd bytes
+// only, or both), and written a while after the game stops changing it.
+static uint32_t srm_size;               // bytes kept (0: no save RAM)
+static char srm_path[PATH_LEN];
+
+static __attribute__((noinline)) void srm_load(void)
+{
+	FIL f; UINT n = 0;
+	uint32_t a = 0;
+	if (f_open(&f, srm_path, FA_READ) == FR_OK) {
+		while (a < srm_size && f_read(&f, scratch, 2048, &n) == FR_OK && n >= 2) {
+			for (UINT i = 0; i + 1 < n && a + i < srm_size; i += 2) tst_wr(SRM_ADDR + a + i, (scratch[i] << 8) | scratch[i + 1]);
+			a += n & ~1u;
+		}
+		f_close(&f);
+	}
+	for (; a < 0x10000; a += 2) tst_wr(SRM_ADDR + a, 0xFFFF);   // (the rest, or a new one: blank)
+}
+
+static void srm_save(void)
+{
+	FIL f; UINT n;
+	if (!srm_size || f_open(&f, srm_path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return;
+	for (uint32_t a = 0; a < srm_size; a += 1024) {
+		for (int i = 0; i < 1024; i += 2) { uint16_t w = tst_rd(SRM_ADDR + a + i); scratch[i] = w >> 8; scratch[i + 1] = w; }
+		f_write(&f, scratch, srm_size - a < 1024 ? srm_size - a : 1024, &n);
+	}
+	f_close(&f);
+}
+
+// Its header says
 // where it is from (0x1F0: the letters J U E, or a hex digit of bits
 // 0 Japan, 2 USA, 3 Europe).
 static int is_cart(const char *p)
@@ -376,6 +411,16 @@ static int cart_load(const char *path)
 				}
 			}
 			cart_region = u ? 1 : j ? 3 : e ? 2 : 0;
+			// (0.60) its save RAM
+			srm_size = 0;
+			if (scratch[0x1B0] == 'R' && scratch[0x1B1] == 'A') {
+				uint32_t s0 = (uint32_t)scratch[0x1B4] << 24 | scratch[0x1B5] << 16 | scratch[0x1B6] << 8 | scratch[0x1B7];
+				uint32_t s1 = (uint32_t)scratch[0x1B8] << 24 | scratch[0x1B9] << 16 | scratch[0x1BA] << 8 | scratch[0x1BB];
+				if (s0 >= 0x200000 && s0 < 0x400000 && s1 >= s0) {
+					uint32_t top = (s1 - 0x200000) & 0x3FFFFF;
+					srm_size = top >= 0xFFFF ? 0x10000 : ((top | 1) + 1);
+				}
+			}
 		}
 		if (n & 1) scratch[n++] = 0xFF;
 		for (UINT i = 0; i < n; i += 2) tst_wr(CART_ADDR + a + i, (scratch[i] << 8) | scratch[i + 1]);
@@ -385,8 +430,14 @@ static int cart_load(const char *path)
 	if (a < size || size < 0x200) { strlcpy_(status_msg, "Read error", sizeof(status_msg)); return 0; }
 	uint32_t m = 0x2000;
 	while (m < size) m <<= 1;
-	CART_CFG = (1u << 23) | (((m - 1) >> 13) & 0x1FF);
+	CART_CFG = (1u << 23) | (srm_size ? 1u << 22 : 0) | (size <= 0x200000 ? 1u << 21 : 0) | (((m - 1) >> 13) & 0x1FF);
 	cart_in = 1;
+	if (srm_size) {
+		strlcpy_(srm_path, path, sizeof(srm_path));
+		char *e = strrchr(srm_path, '.');
+		if (e && strlen(srm_path) + 4 < sizeof(srm_path)) strcpy(e, ".srm");
+		srm_load();
+	}
 	printf_("cart: %s, %u KB, region %u\n", path, (unsigned)(size >> 10), cart_region);
 	return 1;
 }
@@ -407,6 +458,7 @@ static int console_start(const char *disc)
 	const char *why = 0;
 	status_msg[0] = 0;
 	if (running) brm_save();
+	if (running && cart_in) srm_save();   // (0.60)
 	running = 0;
 	cfg_shadow = (cfg_shadow & ~CC_RUN) | CC_COLD;
 	core_write();

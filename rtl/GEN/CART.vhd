@@ -10,6 +10,7 @@ entity CART is
 		ENABLE		: in std_logic;
 		
 		ROM_MODE		: in std_logic := '0';
+		SRAM_EN		: in std_logic := '0';	-- (NEXTMegaCD 0.60) a cartridge's save RAM at 200000-3FFFFF
 		RAM_ID		: in std_logic_vector(7 downto 0);
 		
 		VA   			: in std_logic_vector(23 downto 1);
@@ -56,7 +57,7 @@ architecture rtl of CART is
 
 begin
 
-	CART_ROM_SEL <= ROM_MODE when CE0_N = '0' and (LDS_N = '0' or UDS_N = '0') and ASEL_N = '0' else '0';
+	CART_ROM_SEL <= ROM_MODE when CE0_N = '0' and (LDS_N = '0' or UDS_N = '0') and ASEL_N = '0' and not (SRAM_EN = '1' and VA(21) = '1') else '0';
 	
 	process( RST_N, CLK )
 	begin
@@ -104,7 +105,7 @@ begin
 	end process;
 	
 	
-	CART_RAM_SEL <= not ROM_MODE when CE0_N = '0' and (LDS_N = '0' or UDS_N = '0') and ASEL_N = '0' else '0';
+	CART_RAM_SEL <= (not ROM_MODE or (SRAM_EN and VA(21))) when CE0_N = '0' and (LDS_N = '0' or UDS_N = '0') and ASEL_N = '0' else '0';
 	
 	process( RST_N, CLK )
 	begin
@@ -118,7 +119,10 @@ begin
 			case RAMS is
 				when MS_IDLE =>
 					if CART_RAM_SEL = '1' and CART_RAM_DTACK_N = '1' then
-						if VA(21) = '0' then						--RAM CART ID 400000-5FFFFF
+						if ROM_MODE = '1' then					--(NEXTMegaCD) a cartridge's save RAM: read and written as words
+							RAM_CE_N <= '0';
+							RAMS <= MS_WAIT;
+						elsif VA(21) = '0' then						--RAM CART ID 400000-5FFFFF
 							CART_RAM_DTACK_N <= '0';
 							CART_RAM_DO <= x"FF" & RAM_ID;
 							RAMS <= MS_END;
@@ -148,7 +152,7 @@ begin
 				
 				when MS_ACCESS =>
 					if RAM_RDY = '1' then
-						CART_RAM_DO <= x"FF" & RAM_DI(7 downto 0);
+						if ROM_MODE = '1' then CART_RAM_DO <= RAM_DI; else CART_RAM_DO <= x"FF" & RAM_DI(7 downto 0); end if;
 						CART_RAM_DTACK_N <= '0';
 						
 						RAMS <= MS_END;

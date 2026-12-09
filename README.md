@@ -11,7 +11,7 @@ Port Lab).
 
 > **New in 0.20:** `.chd` discs, decoded by the Next's Raspberry Pi accelerator. The `.chd` stays on the Next's SD card; see [CHD discs](#chd-discs).
 
-> **Status: 0.59, the first builds.** Everything is written, but it has not
+> **Status: 0.60, the first builds.** Everything is written, but it has not
 > been built or run on a Next yet. The big question is whether the whole
 > Mega CD fits the KS3's FPGA (an XC7A35T, which SNESNext already fills to
 > 97 %): two 68000s, the Mega Drive's VDP and sound, and the Mega CD's gate
@@ -38,7 +38,9 @@ Port Lab).
   (rotation and scaling), the CD controller, the RF5C164 PCM sound, and CD
   audio tracks.
 - Mega Drive cartridges too: `.md` and `.gen` files up to 3 MB (no mappers,
-  no cartridge save RAM, no SVP), chosen from the same list as the discs.
+  no SVP), chosen from the same list as the discs. A cartridge's save RAM
+  (0.60) is kept next to it as a `.srm` file of the same name, written a
+  moment after the game saves.
 - Discs as `.cue` + `.bin`: one `.bin` for the whole disc, or one per track.
   Data tracks of 2048 or 2352 bytes a sector.
 - Discs as `.chd` (0.20), with the Next's Raspberry Pi accelerator doing the
@@ -199,10 +201,10 @@ MiSTer keeps in block RAM, are in the KS3's SRAM here.
 
 ## Building from source
 
-Double-click `build_all_0.59.bat` (Vivado 2020.2 or newer, the free edition).
+Double-click `build_all_0.60.bat` (Vivado 2020.2 or newer, the free edition).
 It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 (a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
-`release\NEXTMegaCD_0.59.zip`.
+`release\NEXTMegaCD_0.60.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
 need clang and ld.lld: `make -C fw`. The Pi's program (`pi/`) comes
