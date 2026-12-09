@@ -470,7 +470,7 @@ always @(posedge clk) begin
 		ptx_c <= 16'd0;
 		ptx_hc <= ptx_hc + 21'd1;
 		if (!pi_flow || prts_s[2] == pi_go || &ptx_hc) ptx_hold <= 0;
-		else if (ptx_hc == 21'd0 && ~&ptx_holds) ptx_holds <= ptx_holds + 12'd1;
+		else if (ptx_hc == 21'd0) ptx_holds <= ptx_holds + 12'd1;   // (0.57: wraps; the firmware takes differences)
 	end
 	else if (ptx_busy) begin
 		if (ptx_c == pi_div) begin

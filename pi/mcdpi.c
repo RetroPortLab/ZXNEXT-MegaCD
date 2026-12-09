@@ -44,7 +44,7 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     12          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     13          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
 #define NSLOT     10          // decoded hunks kept (0.29: 10, was 8)
 #define AHEAD     6           // hunks read ahead of the one playing (0.29: 6, about 0.6 s of audio)
@@ -56,6 +56,11 @@ static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;     // everything below
 static pthread_mutex_t txm = PTHREAD_MUTEX_INITIALIZER;    // the serial line out
 static pthread_cond_t  cv = PTHREAD_COND_INITIALIZER;
 static volatile time_t last_rx;
+// PROTO 13: figures for the core's menu (a diagnostic line), since the last
+// ping: bytes in and out, file bytes, sectors sent, hunks decoded and how
+// long they took, the longest a sector waited for its hunk
+static volatile uint32_t d_rx, d_tx, d_file, d_secs, d_dn, d_dsum, d_dmax, d_wmax, d_again;
+static uint32_t us_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)(t.tv_sec * 1000000u + t.tv_nsec / 1000); }
 
 // ------------------------------------------------------------ serial out
 static void tx_all(const uint8_t *b, size_t n)
@@ -63,6 +68,7 @@ static void tx_all(const uint8_t *b, size_t n)
 	while (n) {
 		ssize_t w = write(1, b, n);
 		if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; _exit(1); }
+		d_tx += (uint32_t)w;
 		b += w; n -= (size_t)w;
 	}
 }
@@ -107,6 +113,7 @@ static void again_if_gap(void)
 	long ms = (now.tv_sec - last_again.tv_sec) * 1000 + (now.tv_nsec - last_again.tv_nsec) / 1000000;
 	if (ms < 30) return;                      // (0.33: 30 ms again)
 	last_again = now;
+	d_again++;
 	send_read(rd_off + rd_got, rd_len - rd_got);
 }
 
@@ -195,8 +202,11 @@ static void *decoder(void *arg)
 		int g = gen;
 		chd_file *c = chd;
 		pthread_mutex_unlock(&mx);
+		uint32_t t0 = us_now();
 		chd_error e = chd_read(c, (uint32_t)h, slot[s].buf);
+		uint32_t dt = us_now() - t0;
 		pthread_mutex_lock(&mx);
+		d_dn++; d_dsum += dt; if (dt > d_dmax) d_dmax = dt;
 		dec_busy = 0; dec_hunk = -1;
 		if (g == gen) {
 			if (e != CHDERR_NONE) memset(slot[s].buf, 0, hunkbytes);
@@ -228,7 +238,10 @@ static void serve_sector(int32_t lba)
 		int32_t h = (int32_t)(fr / fph);
 		int s;
 		int c0 = cancels;
+		uint32_t w0 = us_now();
 		while ((s = find_slot(h)) < 0 && chd && c0 == cancels) { want = h; pthread_cond_broadcast(&cv); pthread_cond_wait(&cv, &mx); }
+		uint32_t wt = us_now() - w0;
+		if (wt > d_wmax) d_wmax = wt;
 		if (s >= 0) {
 			const uint8_t *src = slot[s].buf + (fr % fph) * CD_FRAME_SIZE;
 			slot[s].age = ++age_now;
@@ -249,6 +262,7 @@ static void serve_sector(int32_t lba)
 		o[12] = bcd(l / 75 / 60); o[13] = bcd(l / 75 % 60); o[14] = bcd(l % 75); o[15] = 1;
 	}
 	out[0] = audio ? 0xA1 : 0xD1;
+	d_secs++;
 	pthread_mutex_lock(&txm);
 	tx_all(out, sizeof(out));
 	pthread_mutex_unlock(&txm);
@@ -479,6 +493,53 @@ static void *watchdog(void *arg)
 	return 0;
 }
 
+// (PROTO 13) the ping's answer: the protocol, flow control, then u16s: a
+// hunk's decoding (average, 0.1 ms; longest, ms), the longest a sector
+// waited (ms), the CPU busy (%), the UART's overruns (all), bytes in and out
+// and the file's (KB/s), pieces asked for again (all), sectors and hunks a
+// second; all since the last ping
+static uint32_t oe_count(void)
+{
+	FILE *f = fopen(uart_kind == 1 ? "/proc/tty/driver/serial" : "/proc/tty/driver/ttyAMA", "r");
+	if (!f) return 65535;
+	char l[256]; uint32_t oe = 0;
+	while (fgets(l, sizeof(l), f)) { char *q = strstr(l, "oe:"); if (q && strstr(l, "rx:")) { char *rx = strstr(l, "rx:"); if (atol(rx + 3) > 0) oe += (uint32_t)atol(q + 3); } }
+	fclose(f);
+	return oe;
+}
+static void ping_reply(uint8_t *v)
+{
+	static uint32_t t_last, c_tot, c_idle;
+	uint32_t now = us_now(), ms = (now - t_last) / 1000;
+	if (!ms) ms = 1;
+	t_last = now;
+	unsigned long long u, n, sy, id, io, irq, sirq;
+	uint32_t cpu = 0;
+	FILE *f = fopen("/proc/stat", "r");
+	if (f && fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu", &u, &n, &sy, &id, &io, &irq, &sirq) == 7) {
+		uint32_t tot = (uint32_t)(u + n + sy + id + io + irq + sirq), idle = (uint32_t)(id + io);
+		if (tot != c_tot) cpu = 100 - (idle - c_idle) * 100 / (tot - c_tot);
+		c_tot = tot; c_idle = idle;
+	}
+	if (f) fclose(f);
+	uint32_t w[11];
+	w[0] = d_dn ? d_dsum / d_dn / 100 : 0;
+	w[1] = d_dmax / 1000;
+	w[2] = d_wmax / 1000;
+	w[3] = cpu;
+	w[4] = oe_count();
+	w[5] = d_rx * 1000 / ms / 1024;
+	w[6] = d_tx * 1000 / ms / 1024;
+	w[7] = d_file * 1000 / ms / 1024;
+	w[8] = d_again;
+	w[9] = d_secs * 1000 / ms;
+	w[10] = d_dn * 1000 / ms;
+	d_rx = d_tx = d_file = d_secs = d_dn = d_dsum = d_dmax = d_wmax = 0;
+	v[0] = PROTO; v[1] = gpio != 0; v[2] = fc_why; v[3] = uart_kind; v[4] = fc_err;
+	for (int i = 0; i < 11; i++) { uint32_t x = w[i] > 65535 ? 65535 : w[i]; v[5 + 2 * i] = x & 255; v[6 + 2 * i] = x >> 8; }
+}
+
+
 int main(void)
 {
 	// (anything on stderr would go down the serial line)
@@ -551,6 +612,7 @@ int main(void)
 	uint8_t buf[4096];
 	for (;;) {
 		ssize_t n = read(0, buf, sizeof(buf));
+		if (n > 0) d_rx += (uint32_t)n;
 		if (n == 0) break;
 		if (n < 0) { if (errno == EINTR || errno == EAGAIN) continue; break; }
 		last_rx = time(0);
@@ -573,7 +635,7 @@ int main(void)
 			int len = need - 5;
 			uint8_t *p = pk + 3;
 			switch (pk[0]) {
-			case 'P': { uint8_t v[5] = { PROTO, gpio != 0, fc_why, uart_kind, fc_err }; send_pkt('p', v, 5); break; }   // (0.37: and flow control; 0.41: why, which UART)
+			case 'P': { uint8_t v[5 + 2 * 11]; ping_reply(v); send_pkt('p', v, sizeof(v)); break; }   // (0.37: and flow control; 0.41: why, which UART; PROTO 13: the figures)
 			case 'O': if (len >= 4) job('O', get32(p)); break;
 			case 'S':
 				if (len >= 4) {
@@ -593,6 +655,7 @@ int main(void)
 					pthread_mutex_lock(&mx);
 					if (rd_on && off == rd_off + rd_got && (uint32_t)(len - 4) <= rd_len - rd_got) {
 						memcpy(rd_buf + rd_got, p + 4, (size_t)(len - 4));
+						d_file += (uint32_t)(len - 4);
 						rd_got += (uint32_t)(len - 4);
 						pthread_cond_broadcast(&cv);
 					}

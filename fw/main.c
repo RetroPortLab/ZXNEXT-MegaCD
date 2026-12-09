@@ -13,7 +13,7 @@
 #include "mcd.h"
 #include "pi.h"
 
-#define VERSION "NEXTMegaCD 0.56"
+#define VERSION "NEXTMegaCD 0.57"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -649,6 +649,12 @@ static void draw_menu(void)
 		osd_item(1 + OI_BACK,  IC_EXIT,    "Back", 0, menu_sel == OI_BACK, 0);
 		osd_rule(1 + OI_RCART); osd_rule(1 + OI_SHARP); osd_rule(1 + OI_BOOST);
 		draw_footer(menu_sel == OI_RCART ? "Restarts the console" : menu_sel == OI_BACK ? "Enter select   Esc back" : "\x1e \x1f change   Esc back", 0);
+		if (mcd_is_chd()) {                          // (0.57) the Pi link's figures, each second
+			char a[40], b[40], c[40];
+			pi_diag(a + 1, b + 1, c + 1, 38); a[0] = b[0] = c[0] = ' ';
+			osd_print(12, a, 0); osd_print(13, b, 0); osd_print(14, c, 0);
+			osd_style(12, ST_FOOT); osd_style(13, ST_FOOT); osd_style(14, ST_FOOT);
+		}
 	}
 	else if (menu_mode == M_CTRL) {
 		draw_title("Controls");
@@ -938,8 +944,8 @@ int main(void)
 			joy_menu_poll();
 			int k; while ((k = input_menu_key())) menu_key(k);
 			static uint32_t scroll_next;
-			if (scroll_on && osd_visible() && (int32_t)(millis() - scroll_next) >= 0) {
-				scroll_next = millis() + 220;
+			if ((scroll_on || (mcd_loaded() && (menu_mode == M_MAIN || menu_mode == M_OPTS))) && osd_visible() && (int32_t)(millis() - scroll_next) >= 0) {
+				scroll_next = millis() + (scroll_on ? 220 : 1000);   // (0.57: the readouts once a second)
 				scroll_t++;
 				draw_menu();
 			}

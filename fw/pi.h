@@ -23,5 +23,6 @@ void pi_stream(int32_t from, int32_t limit, int ask);
 int  pi_have(int32_t lba);
 int32_t pi_next(void);
 void pi_drop(void);
+void pi_diag(char *a, char *b, char *c, int n);   // 0.57
 
 #endif
