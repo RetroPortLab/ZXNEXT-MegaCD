@@ -1,9 +1,14 @@
 /* NEXTMegaCD control CPU: 52 KB block RAM at 0 (0.20: was 48 KB) */
 MEMORY { RAM (rwx) : ORIGIN = 0x00000000, LENGTH = 52K }
 SECTIONS {
-	.text : { *(.text.start) *(.text*) *(.rodata*) *(.srodata*) } > RAM
-	.data : { *(.data*) *(.sdata*) } > RAM
-	.bss (NOLOAD) : { . = ALIGN(4); __bss_start = .; *(.bss*) *(.sbss*) *(COMMON) . = ALIGN(4); __bss_end = .; } > RAM
+	.text : { *(.text.start) *(.text*) *(.rodata*) } > RAM
+	/* (0.67) the small data (.srodata, .sdata, .sbss) together, and gp in
+	   the middle of it: the linker turns each lui + addi/lw/sw to one of
+	   them into a single gp-relative instruction (RISC-V relaxation) */
+	.sdata : { __sdata_start = .; *(.srodata*) *(.sdata*) } > RAM
+	.data : { *(.data*) } > RAM
+	.bss (NOLOAD) : { . = ALIGN(4); __bss_start = .; *(.sbss*) *(.bss*) *(COMMON) . = ALIGN(4); __bss_end = .; } > RAM
+	__global_pointer$ = __sdata_start + 0x800;
 	__stack_top = ORIGIN(RAM) + LENGTH(RAM);
 	/* the stack needs up to ~1 KB (a game loaded from the menu's list); 0.17 and
 	   0.18 left less, and it ran into FatFs's data: never again.  (0.27: 1408,

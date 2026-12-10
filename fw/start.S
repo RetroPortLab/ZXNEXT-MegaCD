@@ -2,6 +2,10 @@
 	.section .text.start
 	.global _start
 _start:
+	.option push
+	.option norelax
+	la   gp, __global_pointer$      # (0.67: gp-relative small data)
+	.option pop
 	la   sp, __stack_top
 	la   t0, __bss_start
 	la   t1, __bss_end

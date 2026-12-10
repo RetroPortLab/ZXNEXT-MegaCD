@@ -1,6 +1,6 @@
 // NEXTMegaCD input (SNESNext's, from AmigaNext's): PS/2 keyboard, Next membrane keyboard,
 // buttons.  Keys are first turned into Amiga raw key codes, as in AmigaNext,
-// then into SNES pad 1 buttons, or menu keys while the OSD is open.
+// then into Mega Drive pad 1 buttons, or menu keys while the OSD is open.
 #include "lib.h"
 #include "hw.h"
 #include "input.h"
@@ -9,26 +9,19 @@
 // ------------------------------------------------------------ Amiga side
 static uint8_t amiga_down[16];          // bitmap of keys currently held
 
-// keys -> pad 1: cursor keys, Z = B, X = A, A = Y, S = X, Q = L, W = R,
-// Space or Tab = Select, Return = Start (SNES names; NEXTMegaCD's core
-// takes them as Mega Drive A = A key, B = Z, C = X, X = Q, Y = S, Z = W,
-// Mode = Space/Tab)
-// (bits as MiSTer's: [0] R [1] L [2] D [3] U [4] A [5] B [6] X [7] Y [8] L
-// [9] R [10] Select [11] Start)
+// keys -> pad 1 (0.67: in the Mega Drive's order, MiSTer's: [0] R [1] L
+// [2] D [3] U [4] A [5] B [6] C [7] Start [8] Mode [9] X [10] Y [11] Z), one
+// key to each button, remappable (Controls > Remap buttons).  Defaults:
+// cursor keys, A = A, Z = B, X = C, Return = Start, Space = Mode, Q = X,
+// S = Y, W = Z (as before)
+const uint8_t key_default[12] = { 0x4E, 0x4F, 0x4D, 0x4C, 0x20, 0x31, 0x32, 0x44, 0x40, 0x10, 0x21, 0x11 };
+uint8_t keymap[12];
+
 static uint16_t pad_bit(uint8_t code)
 {
-	switch (code) {
-	case 0x4C: return 0x008; case 0x4D: return 0x004; case 0x4F: return 0x002; case 0x4E: return 0x001;
-	case 0x32: return 0x010;                      // X: A
-	case 0x31: return 0x020;                      // Z: B
-	case 0x21: return 0x040;                      // S: X
-	case 0x20: return 0x080;                      // A: Y
-	case 0x10: return 0x100;                      // Q: L
-	case 0x11: return 0x200;                      // W: R
-	case 0x40: case 0x42: return 0x400;           // Space, Tab: Select
-	case 0x44: case 0x43: return 0x800;           // Return, keypad Enter: Start
-	}
-	return 0;
+	uint16_t b = 0;
+	for (int i = 0; i < 12; i++) if (keymap[i] == code) b |= 1u << i;
+	return b;
 }
 
 static uint8_t pad_keys[12];                    // how many keys hold each pad bit
@@ -51,6 +44,7 @@ uint16_t input_pad(void)
 void input_release_all(void)
 {
 	for (int c = 0; c < 128; c++) if (amiga_down[c >> 3] & (1u << (c & 7))) amiga_key(c, 0);
+	memset(pad_keys, 0, sizeof(pad_keys));     // (0.67: also after a remap)
 }
 
 // ------------------------------------------------------------ menu key queue
@@ -76,10 +70,31 @@ static const char amiga_chr[0x40] = {
 };
 
 
+// a key's name for the menu (0.67)
+static const char key_names[] =
+	"\x40" "Spc\0" "\x41" "Bksp\0" "\x42" "Tab\0" "\x43" "Ent\0" "\x44" "Ret\0" "\x46" "Del\0"
+	"\x60" "Shift\0" "\x61" "Shift\0" "\x62" "Caps\0" "\x63" "Ctrl\0" "\x64" "Alt\0" "\x65" "Alt\0"
+	"\x4C" "Up\0" "\x4D" "Down\0" "\x4E" "Right\0" "\x4F" "Left\0";
+const char *key_name(uint8_t c)
+{
+	static char b[4];
+	if (c == 0xFF) return "-";
+	for (const char *n = key_names; *n; n += strlen(n) + 1) if ((uint8_t)*n == c) return n + 1;
+	b[1] = 0;
+	if (c < 0x40 && amiga_chr[c]) b[0] = amiga_chr[c] >= 'a' && amiga_chr[c] <= 'z' ? amiga_chr[c] - 32 : amiga_chr[c];
+	else { b[0] = '#'; b[1] = "0123456789ABCDEF"[c >> 4]; b[2] = "0123456789ABCDEF"[c & 15]; b[3] = 0; }
+	return b;
+}
+
+static uint8_t capture;
+void input_capture(int on) { capture = on; }
+
 static void key_event(uint8_t amiga, int down)
 {
 	if (osd_visible()) {
 		if (!down) return;
+		// (0.67) Remap buttons: the next key, as itself (Esc still cancels)
+		if (capture && amiga != 0x45) { capture = 0; menu_push(MK_KEY | amiga); return; }
 		switch (amiga) {
 		case 0x4C: menu_push(MK_UP); break;
 		case 0x4D: menu_push(MK_DOWN); break;

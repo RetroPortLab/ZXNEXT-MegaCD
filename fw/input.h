@@ -17,6 +17,9 @@ int  input_take_menu_toggle(void);
 void input_menu_toggle(void);                    // as the menu key does (Start + Z on a pad)
 int  input_take_reset(void);
 void input_capture(int on);                      // menu: deliver the next key as MK_KEY | code
-uint16_t input_pad(void);                         // keyboard pad 1, core_cfg[31:24] layout
+uint16_t input_pad(void);                         // keyboard pad 1, Mega Drive order
+extern uint8_t keymap[12];                       // (0.67) the key for each pad 1 button (Amiga code, 0xFF none)
+extern const uint8_t key_default[12];
+const char *key_name(uint8_t code);
 
 #endif

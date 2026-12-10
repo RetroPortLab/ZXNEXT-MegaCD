@@ -35,7 +35,8 @@ $(B)/start.o: start.S
 	$(CC) $(TARGET) -c $< -o $@
 
 $(B)/fw.elf: $(OBJS) $(LDS)
-	$(LD) -T $(LDS) --gc-sections -o $@ $(OBJS)
+	$(LD) -T $(LDS) --gc-sections --relax-gp -o $@ $(OBJS)
+# (0.67: --relax-gp: gp-relative small data, link.ld/start.S; ~3 KB smaller)
 	@e=$$(llvm-nm $@ | sed -n 's/ [A-Za-z] __bss_end$$//p'); t=$$(llvm-nm $@ | sed -n 's/ [A-Za-z] __stack_top$$//p'); \
 	python3 tools/stack_peak.py $@ $(B) $$((0x$$t - 0x$$e)) || { echo "firmware too big for its stack"; rm -f $@; exit 1; }
 # (0.65: the stack's deepest chain measured, with 64 bytes to spare, in place

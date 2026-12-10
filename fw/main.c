@@ -13,13 +13,15 @@
 #include "mcd.h"
 #include "pi.h"
 
-#define VERSION "NEXTMegaCD 0.66"
+#define VERSION "NEXTMegaCD 0.67"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
 #define VID_DBG1    REG(0x1D)   // {console lines per frame [30:21], master clocks per frame [20:0]}
 #define VID_DBG2    REG(0x1E)
-#define KEY_PAD     REG(0x19)   // keyboard pad 1 (12 bits, SNES order: the core maps it)
+#define KEY_PAD     REG(0x19)   // keyboard pad 1 (12 bits, Mega Drive order, 0.67)
+#define BTN_MAP_LO  REG(0x2E)   // (0.67) the pads' buttons remapped, 4 bits a button
+#define BTN_MAP_HI  REG(0x2F)
 #define BRM_ADDR    REG(0x26)   // backup RAM: address
 #define BRM_DATA    REG(0x27)   // backup RAM: a byte (both ways step the address)
 #define BRM_DIRTY   REG(0x28)   // [0] the console wrote the backup RAM since the last read
@@ -57,6 +59,17 @@ static int home_card;            // the card with /megacd: the default drive
 // ------------------------------------------------------------ settings
 static char disc_path[PATH_LEN] = "";
 static char bios_path[PATH_LEN] = "";   // (0.18) the BIOS chosen in the menu, a .bin or .rom ("": boot.rom)
+// (0.67) the pad button each Mega Drive button comes from (MiSTer's order:
+// R L D U A B C Start Mode X Y Z; values 0-5 the stick's R L D U C B, 6-11
+// Z Y X A Start Mode, 15 none): as wired, by default
+static const uint8_t pad_default[12] = { 0, 1, 2, 3, 9, 5, 4, 10, 11, 8, 7, 6 };
+static uint8_t padmap[12];
+static __attribute__((noinline)) void btn_map_write(void)
+{
+	uint32_t m = 0;
+	for (int i = 11; i >= 0; i--) { m = m << 4 | (padmap[i] & 15); if (i == 6) { BTN_MAP_HI = m; m = 0; } }
+	BTN_MAP_LO = m;
+}
 static uint8_t pads_hold;        // pads kept from the console: menu just closed, or Start + Z, until every button is up
 static uint8_t mdpad = 1;        // scan Mega Drive pads
 static uint8_t pad3;             // 3-button pads for the games
@@ -88,6 +101,23 @@ static uint8_t cart_in;          // a Mega Drive cartridge is loaded (disc_path 
 static uint8_t cart_region;      // its own: 1 USA, 2 Europe, 3 Japan, 0 unknown
 
 static const char *cfg_name(void) { return "/megacd/nextmegacd.cfg"; }
+// (0.67) the remapped buttons in the settings file: one hex digit a nibble
+// (keys: 24, two a button; pads: 12)
+static __attribute__((noinline)) char *hex_out(char *p, const uint8_t *b, int n, int two)
+{
+	for (int i = 0; i < n; i++) { if (two) *p++ = "0123456789ABCDEF"[b[i] >> 4]; *p++ = "0123456789ABCDEF"[b[i] & 15]; }
+	*p++ = '\n';
+	return p;
+}
+static __attribute__((noinline)) void hex_in(uint8_t *b, const char *v, int two)
+{
+	if (strlen(v) < (two ? 24u : 12u)) return;
+	for (int i = 0; i < 12; i++) {
+		uint8_t x = 0;
+		for (int k = 0; k <= two; k++) { char c = *v++; x = x << 4 | (c >= 'A' ? (c & 7) + 9 : c - '0'); }
+		b[i] = x;
+	}
+}
 static int atoi_(const char *v) { int n = 0; while (*v >= '0' && *v <= '9') n = n * 10 + *v++ - '0'; return n; }
 static const char *const region_cfg[4] = { "auto", "usa", "europe", "japan" };
 
@@ -109,6 +139,11 @@ static void cfg_save(void)
 	          vga_mode == 1 ? "31k" : vga_mode == 2 ? "15k" : "auto",
 	          sprlimit ? "high" : "normal", ym3438 ? "ym3438" : "ym2612");
 	for (unsigned i = 0; i < CFG_NUMS; i++) { int l = strlen(line); snprintf_(line + l, 1000 - l, "%s=%u\n", cfg_num[i].key, *cfg_num[i].v); }
+	// (0.67) the remapped buttons: keys= two hex digits a button, pads= one
+	char *p = line + strlen(line);
+	memcpy(p, "keys=", 5); p = hex_out(p + 5, keymap, 12, 1);
+	memcpy(p, "pads=", 5); p = hex_out(p + 5, padmap, 12, 0);
+	*p = 0;
 	f_write(&f, line, strlen(line), &n);
 	f_close(&f);
 }
@@ -159,6 +194,8 @@ static __attribute__((noinline)) void cfg_load(void)
 			else if (!strcmp(l, "vga")) vga_mode = !strcmp(v, "31k") ? 1 : !strcmp(v, "15k") ? 2 : 0;
 			else if (!strcmp(l, "sprite_limit")) sprlimit = v[0] == 'h';
 			else if (!strcmp(l, "fm_chip")) ym3438 = !strcmp(v, "ym3438");
+			else if (!strcmp(l, "keys")) hex_in(keymap, v, 1);
+			else if (!strcmp(l, "pads")) hex_in(padmap, v, 0);
 			else for (unsigned i = 0; i < CFG_NUMS; i++) if (!strcmp(l, cfg_num[i].key)) { int x = atoi_(v); *cfg_num[i].v = x > cfg_num[i].max ? cfg_num[i].max : x; }
 		}
 		if (!e) break;
@@ -194,6 +231,7 @@ static void core_write(void)
 	cfg_shadow = c;
 	CORE_CFG = c;
 	KEY_PAD = osd_visible() ? 0 : input_pad();
+	btn_map_write();
 }
 
 // SRAM port: byte address, one 16-bit word at a time
@@ -622,10 +660,17 @@ static void win_start(const char *name)
 }
 
 // ------------------------------------------------------------ menu
-enum { M_MAIN, M_FILES, M_CTRL, M_OPTS };
+enum { M_MAIN, M_FILES, M_CTRL, M_OPTS, M_REMAP };
 enum { OI_SPR, OI_FM, OI_DOTS, OI_RCART, OI_BORDER, OI_BLEND, OI_H32, OI_SHARP, OI_FILT, OI_BOOST, OI_BACK, OPT_ITEMS };
 enum { MI_DISC, MI_EJECT, MI_RESET, MI_BIOS, MI_CTRL, MI_OPTS, MI_REGION, MI_ASPECT, MI_SCAN, MI_HDMI, MI_TIMING, MI_VGA, MI_AUTO, MI_EXIT, MAIN_ITEMS };
-enum { CI_MDPAD, CI_PAD3, CI_SWAP, CI_BACK, CTRL_ITEMS };
+enum { CI_MDPAD, CI_PAD3, CI_SWAP, CI_REMAP, CI_BACK, CTRL_ITEMS };
+// (0.67) Remap buttons: the 12 buttons in the pad's order, then Defaults, Back
+#define REMAP_ITEMS 14
+static const uint8_t remap_ord[12] = { 3, 2, 1, 0, 4, 5, 6, 9, 10, 11, 7, 8 };   // Up Down Left Right A B C X Y Z Start Mode
+static const char btn_name[12][6] = { "Right", "Left", "Down", "Up", "A", "B", "C", "Start", "Mode", "X", "Y", "Z" };
+static const uint8_t phys_btn[12] = { 0, 1, 2, 3, 6, 5, 11, 10, 9, 4, 7, 8 };   // a pad button's own name
+static uint8_t remap_wait;          // listening for button remap_wait - 1's new key or pad button
+static uint16_t remap_prev;         // the pad buttons held when listening began
 
 static int scroll_t, scroll_on;
 static const char *scrolled(const char *s, int room)
@@ -727,11 +772,27 @@ static void draw_menu(void)
 			if (i == CI_MDPAD)      osd_item(l, IC_JOYSTICK, "Mega Drive pads", mdpad ? "on" : "off (sticks)", sel, 1);
 			else if (i == CI_PAD3)  osd_item(l, IC_JOYSTICK, "Pads for games", pad3 ? "3 buttons" : "6 buttons", sel, 1);
 			else if (i == CI_SWAP)  osd_item(l, IC_JOYSTICK, "Player 1", joyswap ? "left port" : "right port", sel, 1);
+			else if (i == CI_REMAP) osd_item(l, IC_JOYSTICK, "Remap buttons", 0, sel, 0);
 			else                    osd_item(l, IC_EXIT, "Back", 0, sel, 0);
 		}
-		osd_rule(1 + CI_SWAP);
-		draw_footer(menu_sel == CI_BACK ? "Enter select   Esc back" : "\x1e \x1f change   Esc back", 0);
+		osd_rule(1 + CI_REMAP);
+		draw_footer(menu_sel >= CI_REMAP ? "Enter select   Esc back" : "\x1e \x1f change   Esc back", 0);
 	}
+	else if (menu_mode == M_REMAP) {
+		draw_title("Remap buttons");
+		for (int i = 0; i < REMAP_ITEMS; i++) {
+			int sel = i == menu_sel, l = 1 + i;
+			if (i < 12) {
+				int b = remap_ord[i];
+				if (remap_wait == i + 1) strcpy(v, "press...");
+				else snprintf_(v, sizeof(v), "%s / pad %s", key_name(keymap[b]), padmap[b] < 12 ? btn_name[phys_btn[padmap[b]]] : "-");
+				osd_item(l, IC_JOYSTICK, btn_name[b], v, sel, 0);
+			}
+			else osd_item(l, i == 12 ? IC_JOYSTICK : IC_EXIT, i == 12 ? "Defaults" : "Back", 0, sel, 0);
+		}
+		osd_rule(1 + 12);
+		draw_footer(remap_wait ? "Press a key or pad button   Esc cancel" : "Enter remap   Esc back", 0);
+		}
 	else {
 		draw_title(pick_bios ? "Choose a BIOS" : "Choose a game");
 		for (int i = 0; i < 13; i++) {
@@ -766,7 +827,7 @@ static void menu_open(void)
 	draw_menu();
 }
 
-static void menu_close(void) { osd_show(0); pads_hold = 1; core_write(); }
+static void menu_close(void) { remap_wait = 0; input_capture(0); osd_show(0); pads_hold = 1; core_write(); }   // (0.67: a remap's listening ends with the menu)
 
 // the file list for a game, or (bios) for the BIOS, at the one chosen last
 static void open_files(int bios)
@@ -780,6 +841,34 @@ static void open_files(int bios)
 	}
 	else if (bios) strcpy(cur_dir, "/megacd");
 	win_start(p[0] ? basename_(p) : 0);
+}
+
+// (0.67) Remap buttons: the pad buttons held on either port, 12 bits as
+// padmap's values (JOY_RAW: [10:0] left {e[4:0], j}, [21:11] right, [22]
+// left Mode, [23] right Mode)
+static uint16_t pad_phys(void)
+{
+	uint32_t r = JOY_RAW;
+	return (uint16_t)(((r | r >> 11) & 0x7FF) | ((r >> 22 | r >> 23) & 1) << 11);
+}
+static void remap_done(void)
+{
+	remap_wait = 0;
+	input_capture(0);
+	input_release_all();
+	core_write();
+	cfg_save();
+	draw_menu();
+}
+// a pad button newly pressed while listening
+static __attribute__((noinline)) void remap_poll(void)
+{
+	uint16_t p = pad_phys(), n = p & ~remap_prev;
+	remap_prev = p;
+	if (!n) return;
+	int i = 0; while (!(n & 1)) { n >>= 1; i++; }
+	padmap[remap_ord[remap_wait - 1]] = i;
+	remap_done();
 }
 
 static __attribute__((noinline)) void menu_key(int k)
@@ -857,10 +946,28 @@ static __attribute__((noinline)) void menu_key(int k)
 			if (menu_sel == CI_MDPAD)      { mdpad = !mdpad; core_write(); cfg_save(); }
 			else if (menu_sel == CI_PAD3)  { pad3 = !pad3; core_write(); cfg_save(); }
 			else if (menu_sel == CI_SWAP)  { joyswap = !joyswap; core_write(); cfg_save(); }
+			else if (menu_sel == CI_REMAP) { if (k == MK_ENTER || k == MK_RIGHT) { menu_mode = M_REMAP; menu_sel = 0; } }
 			else if (k == MK_ENTER) { menu_mode = M_MAIN; menu_sel = MI_CTRL; }
 			break;
 		}
 	}
+	else if (menu_mode == M_REMAP) {
+		if (remap_wait) {
+			// a key (MK_KEY | code) or Esc; a pad button comes from remap_poll
+			if (k & MK_KEY) { keymap[remap_ord[remap_wait - 1]] = k & 0x7F; remap_done(); }
+			else if (k == MK_ESC || k == MK_BACK) { remap_wait = 0; input_capture(0); }
+		}
+		else switch (k) {
+		case MK_UP:   menu_sel = (menu_sel + REMAP_ITEMS - 1) % REMAP_ITEMS; break;
+		case MK_DOWN: menu_sel = (menu_sel + 1) % REMAP_ITEMS; break;
+		case MK_ESC: case MK_BACK: menu_mode = M_CTRL; menu_sel = CI_REMAP; break;
+		case MK_ENTER: case MK_RIGHT:
+			if (menu_sel < 12) { remap_wait = menu_sel + 1; remap_prev = pad_phys(); input_capture(1); }
+			else if (menu_sel == 12) { memcpy(keymap, key_default, 12); memcpy(padmap, pad_default, 12); remap_done(); }
+			else if (k == MK_ENTER) { menu_mode = M_CTRL; menu_sel = CI_REMAP; }
+			break;
+		}
+		}
 	else {
 		switch (k) {
 		case MK_UP:
@@ -976,6 +1083,8 @@ int main(void)
 	set_video();
 	osd_show(0);
 	input_init();
+	memcpy(keymap, key_default, 12);   // (0.67) the buttons as wired, until the settings say otherwise
+	memcpy(padmap, pad_default, 12);
 
 	for (int tries = 0; tries < 3 && !card_ok[0]; tries++) {
 		card_ok[0] = f_mount(&fs[0], "0:", 1) == FR_OK;
@@ -1005,7 +1114,7 @@ int main(void)
 		if (input_take_menu_toggle()) { if (osd_visible()) menu_close(); else menu_open(); }
 		if (input_take_reset()) console_reset();
 		if (osd_visible()) {
-			joy_menu_poll();
+			if (remap_wait) remap_poll(); else joy_menu_poll();
 			int k; while ((k = input_menu_key())) menu_key(k);
 			static uint32_t scroll_next;
 			if (scroll_on && osd_visible() && (int32_t)(millis() - scroll_next) >= 0) {
