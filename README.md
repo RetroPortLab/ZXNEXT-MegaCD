@@ -4,12 +4,16 @@ NEXTMegaCD turns a ZX Spectrum Next KS3 (board Issue 5) into a Mega Drive with
 a Mega CD attached. It runs as a core of its own, started from the Next's
 "Select Core" screen, with its own on-screen menu for choosing discs and
 settings. It is a port of MiSTer's MegaCD core (by srg320, on the Genesis
-core by Gregory Estrade and Sorgelig) to the Next, by Mike Cottrell (Retro
-Port Lab).
+core by Gregory Estrade and Sorgelig) to the Next, by Tyke (Retro Port
+Lab).
 
 ![NEXTMegaCD](assets/core_megacd.png)
 
-> **New in 0.20:** `.chd` discs, decoded by the Next's Raspberry Pi accelerator. The `.chd` stays on the Next's SD card; see [CHD discs](#chd-discs).
+> **0.65, the first release.** Played on a real KS3: Mega CD games from
+> `.cue` / `.bin` or `.chd` (decoded on the Next's Pi accelerator, with
+> smooth CD audio and FMV), and Mega Drive cartridges with their save RAM.
+> Coming from a test build? Delete `\megacd\nextmegacd.cfg` first: see
+> [Installing](#installing).
 
 ## Contents
 
@@ -35,7 +39,7 @@ Port Lab).
   (0.60) is kept next to it as a `.srm` file of the same name, written a
   moment after the game saves.
 - Discs as `.cue` + `.bin`: one `.bin` for the whole disc, or one per track.
-  Data tracks of 2048 or 2352 bytes a sector.
+  Data tracks of 2048 or 2352 bytes a sector; up to 56 tracks a disc.
 - Discs as `.chd` (0.20), with the Next's Raspberry Pi accelerator doing the
   decoding: see [CHD discs](#chd-discs).
 - The Mega CD BIOS from the SD card (not included), chosen in the menu: any
@@ -74,6 +78,13 @@ Port Lab).
 4. Put your discs in `\megacd`, one folder per game is tidiest.
 5. Open the Next's **Select Core** screen and choose **Mega CD**.
 
+**Updating, or coming from a test build:** copy the new `machines\megacd`
+folder over the old one (the core and its `mcdpi.gz` go together). If you
+ran any build before 0.65, delete `\megacd\nextmegacd.cfg` once: 0.63 and
+0.64 could save a damaged settings file, which then upset any version (discs
+not starting, "CLOSE THE CD DOOR", CD audio stopping). Your saves in
+`backup.brm` are not affected by this.
+
 | Path | What it is |
 | --- | --- |
 | `\machines\megacd\core3.bit`, `core.cfg`, `core.nxi` | The core, its name and its picture for the cores screen |
@@ -84,6 +95,7 @@ Port Lab).
 | `\megacd\<game>\cd_bios.rom` | A BIOS for that game only (optional) |
 | `\megacd\nextmegacd.cfg` | Settings, written by the core |
 | `\megacd\backup.brm` | The backup RAM, written by the core |
+| `\megacd\<game>\<game>.srm` | A Mega Drive cartridge's save RAM, written by the core |
 
 ## Using it
 
@@ -165,14 +177,18 @@ own tools use it:
   without dropping bytes, so `mcdpi` turns on its auto-RTS (the Pi's GPIO 17,
   the Next's `accel_io[17]`), which says "full" when 4 bytes are waiting, and
   the FPGA holds the next byte until it clears. Before 0.37 the core slowed
-  down after each lost piece instead, which made CD audio late. The menu's
-  `Pi:` line still counts lost pieces and late sectors.
+  down after each lost piece instead, which made CD audio late.
 - While a `.chd` is in, the core pings the Pi every 20 seconds. A minute
   after the last ping (another core started, say) `mcdpi` gives the Pi's
   console back.
 
-It needs a Next with the Pi accelerator, running NextPi. If the Pi doesn't
-answer, the menu says so and `.cue` / `.bin` discs still work as before.
+It needs a Next with the Pi accelerator, at its `SUP>` console (NextPi, or
+Alpine Next). If the Pi doesn't answer, the menu says "No answer from the
+Pi"; if mcdpi doesn't start, it says `mcdpi X:` with the step it stopped at
+and the last thing the Pi printed (P its prompt, A admin mode, D a folder it
+can run mcdpi from, H the check for a copy already there, F `mcdpi.gz` not
+on the Next's card, U the copy, W unpacking it, S starting it, C the fast
+link). `.cue` / `.bin` discs work without the Pi.
 
 ## Fitting the FPGA
 
@@ -206,7 +222,9 @@ It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 `release\NEXTMegaCD_0.65.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
-need clang and ld.lld: `make -C fw`. The Pi's program (`pi/`) comes
+need clang and ld.lld: `make -C fw`. The build measures the firmware's
+deepest stack (`fw/tools/stack_peak.py`, 0.65) and stops if it would not fit
+with 64 bytes to spare. The Pi's program (`pi/`) comes
 ready-built as `sdcard\machines\megacd\mcdpi.gz`; to rebuild it you need
 zig (`pip install ziglang`): `make -C pi`.
 
