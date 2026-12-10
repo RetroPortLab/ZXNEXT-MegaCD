@@ -11,13 +11,6 @@ Port Lab).
 
 > **New in 0.20:** `.chd` discs, decoded by the Next's Raspberry Pi accelerator. The `.chd` stays on the Next's SD card; see [CHD discs](#chd-discs).
 
-> **Status: 0.60, the first builds.** Everything is written, but it has not
-> been built or run on a Next yet. The big question is whether the whole
-> Mega CD fits the KS3's FPGA (an XC7A35T, which SNESNext already fills to
-> 97 %): two 68000s, the Mega Drive's VDP and sound, and the Mega CD's gate
-> array, CD controller and PCM sound. The first full synthesis came out 5 % too big; 0.8
-> trimmed it to 90 % (18,759 LUTs), timing met. See [Fitting the FPGA](#fitting-the-fpga).
-
 ## Contents
 
 - [What it does](#what-it-does)
