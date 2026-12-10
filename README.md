@@ -47,7 +47,8 @@ Port Lab).
 - Region: from the BIOS, or set to USA, Europe or Japan.
 - Multi-disc games: choosing another disc from the same folder swaps the
   disc in the running console, as opening the tray would.
-- HDMI at 720 x 480 (the default) or 1280 x 720, with sound; VGA at 31 kHz,
+- HDMI at 1280 x 720 (the default), 720 x 480, or 720 x 576 at 50 Hz for PAL
+  games, with sound; VGA at 31 kHz,
   or 15 kHz RGB for a SCART television. H32 and H40 modes fill the same
   width, as on a television. Scanlines at 25, 50 or 75 %.
 - Two joystick ports: Mega Drive 3- and 6-button pads, or Atari-style sticks;
@@ -165,8 +166,6 @@ own tools use it:
 
 It needs a Next with the Pi accelerator, running NextPi. If the Pi doesn't
 answer, the menu says so and `.cue` / `.bin` discs still work as before.
-Not yet tried on a real Next: the link was tested in simulation and against
-a stand-in console, not against NextPi itself.
 
 ## Fitting the FPGA
 
