@@ -163,7 +163,10 @@ with its key and its pad button. Choose one and press the key or pad button
 you want for it: the menu listens for either, and the first one pressed
 wins (Esc cancels). Each button has one key (for player 1) and one pad
 button (for both pads, so a pad's B and C can be swapped, or Start moved to
-another button). **Defaults** puts everything back. The choices are kept in
+another button). Pads as wired go straight to the console; once a pad
+button is remapped, the core's little CPU makes the pads from the buttons
+(0.68: the remap in the FPGA's own logic did not fit), quick enough for
+games but it can lag during a save to the SD card. **Defaults** puts everything back. The choices are kept in
 `nextmegacd.cfg` (`keys=` and `pads=`).
 
 The Next's **NMI** button resets the console; holding its **Reset** button for
@@ -239,10 +242,10 @@ MiSTer keeps in block RAM, are in the KS3's SRAM here.
 
 ## Building from source
 
-Double-click `build_all_0.67.bat` (Vivado 2020.2 or newer, the free edition).
+Double-click `build_all_0.68.bat` (Vivado 2020.2 or newer, the free edition).
 It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 (a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
-`release\NEXTMegaCD_0.67.zip`.
+`release\NEXTMegaCD_0.68.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
 need clang and ld.lld: `make -C fw`. The build measures the firmware's

@@ -112,12 +112,10 @@ module host_soc #(
 	// [23:21] Start; each picks a pad button: 0 B (fire 1), 1 C (fire 2),
 	// 2 A, 3 X, 4 Y, 5 Z, 6 Start, 7 Mode
 	output reg [23:0] pad_map = 24'd0,          // NEXTMegaCD: the cartridge settings (megacdnext_core.v)
-	// NEXTMegaCD 0.67: the pads' buttons remapped (0x2E [23:0], 0x2F [47:24]):
-	// 4 bits for each Mega Drive button (MiSTer's order, R L D U A B C Start
-	// Mode X Y Z), the pad button it comes from (0-5 the stick's R L D U and
-	// fires 1, 2 (a pad's C, B), 6-11 Z Y X A Start Mode; 12-15 none).  Reset:
-	// as wired before (md_pad).
-	output reg [47:0] btn_map = 48'h678BA4593210,
+	// NEXTMegaCD 0.67: the pads remapped (Controls > Remap buttons): the
+	// firmware writes both pads, Mega Drive order, [11:0] player 1, [23:12]
+	// player 2, [24] use these (else the pads as wired)
+	output reg [24:0] fw_pads = 0,
 	// SNESNext 0.18: MSU-1 (msu1.v and the core's audio player)
 	//   0x2A W  msu_cmd (toggles msu_cmd_t)   R  msu_r0: events and settings
 	//   0x2B W  msu_aw  (toggles msu_aw_t)    R  msu_r1: the data port offset
@@ -660,8 +658,7 @@ always @(posedge clk) begin
 				6'h1B: video_cfg <= mem_wdata[15:0];
 				6'h1C: core_cfg <= mem_wdata;
 				6'h29: pad_map <= mem_wdata[23:0];
-				6'h2E: btn_map[23:0] <= mem_wdata[23:0];
-				6'h2F: btn_map[47:24] <= mem_wdata[23:0];
+				6'h2E: fw_pads <= mem_wdata[24:0];
 				6'h2A: begin msu_cmd <= mem_wdata[7:0]; msu_cmd_t <= ~msu_cmd_t; end
 				6'h2B: begin msu_aw <= mem_wdata[17:0]; msu_aw_t <= ~msu_aw_t; end
 				6'h20: begin cd_dat <= mem_wdata[10:0]; cd_dat_wr <= 1; end

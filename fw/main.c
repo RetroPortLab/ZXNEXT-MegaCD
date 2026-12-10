@@ -13,15 +13,14 @@
 #include "mcd.h"
 #include "pi.h"
 
-#define VERSION "NEXTMegaCD 0.67"
+#define VERSION "NEXTMegaCD 0.68"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
 #define VID_DBG1    REG(0x1D)   // {console lines per frame [30:21], master clocks per frame [20:0]}
 #define VID_DBG2    REG(0x1E)
 #define KEY_PAD     REG(0x19)   // keyboard pad 1 (12 bits, Mega Drive order, 0.67)
-#define BTN_MAP_LO  REG(0x2E)   // (0.67) the pads' buttons remapped, 4 bits a button
-#define BTN_MAP_HI  REG(0x2F)
+#define FW_PADS     REG(0x2E)   // (0.67) both pads when remapped: [11:0] player 1, [23:12] player 2, [24] on
 #define BRM_ADDR    REG(0x26)   // backup RAM: address
 #define BRM_DATA    REG(0x27)   // backup RAM: a byte (both ways step the address)
 #define BRM_DIRTY   REG(0x28)   // [0] the console wrote the backup RAM since the last read
@@ -64,11 +63,26 @@ static char bios_path[PATH_LEN] = "";   // (0.18) the BIOS chosen in the menu, a
 // Z Y X A Start Mode, 15 none): as wired, by default
 static const uint8_t pad_default[12] = { 0, 1, 2, 3, 9, 5, 4, 10, 11, 8, 7, 6 };
 static uint8_t padmap[12];
+// (0.67) with any pad button remapped, the firmware makes both pads from
+// JOY_RAW ([10:0] left {e[4:0], j}, [21:11] right, [22]/[23] the Modes);
+// as wired, the core takes them straight (no delay)
+static uint8_t pads_fw;
+static uint8_t joyswap;          // (declared again below, with the settings)
+static uint16_t pad_mapped(uint16_t ph)
+{
+	uint16_t o = 0;
+	for (int i = 0; i < 12; i++) if (padmap[i] < 12 && (ph >> padmap[i] & 1)) o |= 1u << i;
+	return o;
+}
 static __attribute__((noinline)) void btn_map_write(void)
 {
-	uint32_t m = 0;
-	for (int i = 11; i >= 0; i--) { m = m << 4 | (padmap[i] & 15); if (i == 6) { BTN_MAP_HI = m; m = 0; } }
-	BTN_MAP_LO = m;
+	pads_fw = memcmp(padmap, pad_default, 12) != 0;
+	if (!pads_fw) { FW_PADS = 0; return; }
+	static uint32_t last = ~0u;
+	uint32_t r = JOY_RAW;
+	uint16_t l = (r & 0x7FF) | (r >> 22 & 1) << 11, rt = (r >> 11 & 0x7FF) | (r >> 23 & 1) << 11;
+	uint32_t v = 1u << 24 | (uint32_t)pad_mapped(joyswap ? rt : l) << 12 | pad_mapped(joyswap ? l : rt);
+	if (v != last) { last = v; FW_PADS = v; }
 }
 static uint8_t pads_hold;        // pads kept from the console: menu just closed, or Start + Z, until every button is up
 static uint8_t mdpad = 1;        // scan Mega Drive pads
@@ -1125,5 +1139,6 @@ int main(void)
 		}
 		uint16_t p = input_pad();
 		if (p != pad_prev) { pad_prev = p; core_write(); }
+		if (pads_fw) btn_map_write();      // (0.67) remapped pads, as often as the loop goes round
 	}
 }

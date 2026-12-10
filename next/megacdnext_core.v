@@ -112,7 +112,7 @@ wire  [5:0] ext_l, ext_r;
 wire [31:0] core_cfg;
 wire [23:0] cart_cfg_h;
 wire [21:0] kpad;
-wire [47:0] btn_map;
+wire [24:0] fw_pads;
 wire        tst_req_t, tst_we;
 reg         tst_ack_t = 0;
 wire [23:1] tst_addr;
@@ -202,7 +202,7 @@ host_soc #(
 	.video_cfg    (video_cfg),
 	.core_cfg     (core_cfg),
 	.pad_map      (cart_cfg_h),
-	.btn_map      (btn_map),
+	.fw_pads      (fw_pads),
 	.msu_cmd      (), .msu_cmd_t (), .msu_aw (), .msu_aw_t (),
 	.msu_r0       (32'd0), .msu_r1 (32'd0), .msu_r2 (32'd0),
 	.core_status  (vid_dbg1),
@@ -295,17 +295,12 @@ wire       rst_n = run_s[3];
 function [11:0] md_pad(input [5:0] j, input [5:0] e);
 	md_pad = {e[0], e[1], e[2], e[5], e[4], j[4], j[5], e[3], j[3], j[2], j[1], j[0]};
 endfunction
-// 0.67: each Mega Drive button from the pad button btn_map names (the
-// menu's Controls > Remap buttons); the reset map is md_pad's wiring:
-// physical {e, j} -> R L D U A(e3) B(j5) C(j4) Start(e4) Mode(e5) X(e2) Y(e1) Z(e0)
-function [11:0] remap(input [11:0] ph, input [47:0] m);
-	integer o;
-	for (o = 0; o < 12; o = o + 1) remap[o] = m[o*4 +: 4] < 4'd12 ? ph[m[o*4 +: 4]] : 1'b0;
-endfunction
 // the keyboard pad: Mega Drive order from the firmware (0.67; it was SNES order)
 wire [11:0] kmd = kpad[11:0];
-wire [11:0] pad1 = pads_off ? 12'd0 : remap(swap ? {ext_l, joy_l} : {ext_r, joy_r}, btn_map) | kmd;   // player 1: the right port
-wire [11:0] pad2 = pads_off ? 12'd0 : remap(swap ? {ext_r, joy_r} : {ext_l, joy_l}, btn_map);
+// 0.67: with buttons remapped the firmware sends both pads (fw_pads[24]);
+// else they are wired straight through (no delay)
+wire [11:0] pad1 = pads_off ? 12'd0 : (fw_pads[24] ? fw_pads[11:0]  : md_pad(swap ? joy_l : joy_r, swap ? ext_l : ext_r)) | kmd;   // player 1: the right port
+wire [11:0] pad2 = pads_off ? 12'd0 :  fw_pads[24] ? fw_pads[23:12] : md_pad(swap ? joy_r : joy_l, swap ? ext_r : ext_l);
 
 // ------------------------------------------------------------------ the Mega Drive
 wire [23:1] GEN_VA;
