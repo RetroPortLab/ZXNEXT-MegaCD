@@ -216,6 +216,17 @@ static int calibrate(const uint8_t *d, int n)
 
 // ------------------------------------------------------------ the console
 static int seen;            // anything at all from the Pi
+// 0.61: for the message when mcdpi doesn't start: the step it got to, and
+// the last 20 characters the Pi's console said (LF as '|')
+static char step = '-';
+static char ptail[21];
+static void tail_add(int c)
+{
+	if (c == '\r') return;
+	if (c < 32 || c > 126) c = '|';
+	for (int i = 0; i < 19; i++) ptail[i] = ptail[i + 1];
+	ptail[19] = c;
+}
 
 // the text a (1) or b (2) from the console, 0 if neither in time
 static int wait_for2(const char *a, const char *b, uint32_t ms)
@@ -226,6 +237,7 @@ static int wait_for2(const char *a, const char *b, uint32_t ms)
 		int c = getb_t(1);
 		if (c < 0) continue;
 		seen = 1;
+		tail_add(c);
 		if (c == a[ka]) { if (!a[++ka]) return 1; } else ka = (c == a[0]);
 		if (b) { if (c == b[kb]) { if (!b[++kb]) return 2; } else kb = (c == b[0]); }
 	}
@@ -249,7 +261,9 @@ static int upload(void)
 	static const char *const where[2] = { "0:/machines/megacd/mcdpi.gz", "1:/machines/megacd/mcdpi.gz" };
 	FIL f;
 	int i = 0;
+	step = 'F';                // (0.61) mcdpi.gz not on the card
 	while (f_open(&f, where[i], FA_READ) != FR_OK) if (++i == 2) return 0;
+	step = 'U';
 	note(" Copying mcdpi to the Pi...");
 	puts_("base64 -d >/tmp/m.gz <<'Z'\r");
 	wait_for("\n", 1000);
@@ -288,7 +302,8 @@ static int start(void)
 	if (!was) { osd_clear(); osd_show(1); }
 	note(" Waiting for the Pi...");
 	PI_CTRL = DIV_CON | RAW | RESTART;
-	seen = 0;
+	seen = 0; step = 'P';
+	for (int i = 0; i < 20; i++) ptail[i] = ' ';
 	int ok = 0;
 	// its prompt (it may still be starting: a minute, if it says anything)
 	for (int i = 0; i < 30 && !ok && (i < 5 || seen); i++) {
@@ -296,20 +311,24 @@ static int start(void)
 		ok = wait_for("SUP", 2000);
 	}
 	if (ok) {
+		step = 'A';
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
 		// (the command's own echo has HA''VE and NE''ED split)
+		step = 'H';
 		puts_("test -x /tmp/mcdpi14 && echo HA''VE || echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
+		step = 'S';
 		puts_("/tmp/mcdpi14\r");
 		ok = 0;
 		if (wait_for("MCDPI14 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
+			step = 'C';
 			ok = c == '2' ? calibrate(div2, sizeof(div2)) : calibrate(div3, sizeof(div3));
 			if (ok && pi_fc) flow();
 		}
@@ -325,7 +344,12 @@ int pi_open(FIL *f, uint8_t *buf512, const char **why)
 	pf = f; pbuf = buf512;
 	rd_len = 0;
 	pi_drop();
-	if (!start()) { *why = seen ? "The Pi didn't start mcdpi" : "No answer from the Pi"; return 0; }
+	if (!start()) {
+		// (0.61: the step and the Pi's last words, in the caller's sector buffer)
+		if (seen) { snprintf_((char *)pbuf, 40, "mcdpi %c: %s", step, ptail); *why = (char *)pbuf; }
+		else *why = "No answer from the Pi";
+		return 0;
+	}
 	served = 0;
 	pace = pace_ok = 0; st_lost = st_slow = st_max = 0;
 	pkt32('O', (uint32_t)f_size(f));

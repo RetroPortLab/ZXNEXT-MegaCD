@@ -41,7 +41,7 @@ typedef struct {
 	uint8_t file;           // which FILE line of the .cue (0 the first)
 } track_t;
 
-#define MAX_TRACKS 76       // (0.60: 76, for the cartridge save RAM; 0.59: 99 again, the readouts gone; 0.57: 58, for the diagnostic readout; 0.48: 99 again, the sector buffer shared; 0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
+#define MAX_TRACKS 64       // (0.61: 64, for the Pi start-up message; 0.60: 76, for the cartridge save RAM; 0.59: 99 again, the readouts gone; 0.57: 58, for the diagnostic readout; 0.48: 99 again, the sector buffer shared; 0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
 static track_t trk[MAX_TRACKS + 1];
 static int ntrk;                 // toc.last
 static int32_t toc_end;
