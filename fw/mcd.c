@@ -41,7 +41,7 @@ typedef struct {
 	uint8_t file;           // which FILE line of the .cue (0 the first)
 } track_t;
 
-#define MAX_TRACKS 50       // (0.63: 50, for the Pi folder test; 0.62: 56, the same; 0.61: 64, for the Pi start-up message; 0.60: 76, for the cartridge save RAM; 0.59: 99 again, the readouts gone; 0.57: 58, for the diagnostic readout; 0.48: 99 again, the sector buffer shared; 0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
+#define MAX_TRACKS 56       // (0.65: 56 again, the stack measured; 0.63: 50, for the Pi folder test; 0.62: 56, the same; 0.61: 64, for the Pi start-up message; 0.60: 76, for the cartridge save RAM; 0.59: 99 again, the readouts gone; 0.57: 58, for the diagnostic readout; 0.48: 99 again, the sector buffer shared; 0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
 static track_t trk[MAX_TRACKS + 1];
 static int ntrk;                 // toc.last
 static int32_t toc_end;
@@ -148,7 +148,11 @@ static int pmsf(char *s)          // "mm:ss:ff" -> sectors, -1 if not one
 	return f + c * 75 + m * 60 * 75;
 }
 
-static int load_cue(const char **why)
+// (0.65: noinline: its 496 bytes of stack only while a .cue is read, not
+// under mcd_load on a .chd's path, where the Pi's start (pi_open, the copy's
+// f_open) went deeper and overran the stack into the last of the .bss: the
+// menu's hot keys and FatFs's volume pointers)
+static __attribute__((noinline)) int load_cue(const char **why)
 {
 	FIL f; UINT got;
 	char *buf = (char *)secbuf, line[160];
@@ -181,10 +185,10 @@ static int load_cue(const char **why)
 			char *s = strrchr(fname, '/');
 			if (s) s[1] = 0; else fname[0] = 0;
 			strlcat_(fname, n, PATH_LEN);
-			FILINFO fi;
-			if (f_stat(fname, &fi) != FR_OK) { f_close(&f); *why = "A .bin of the .cue is missing"; return 0; }
+			FILINFO *fi = (FILINFO *)(secbuf + 1024);   // (0.65: in the sector buffer past the .cue's 512 bytes, not the stack)
+			if (f_stat(fname, fi) != FR_OK) { f_close(&f); *why = "A .bin of the .cue is missing"; return 0; }
 			if (!strchr(rest, 'B') && !strchr(rest, 'M') && !strchr(rest, 'W')) { f_close(&f); *why = "Unsupported file in the .cue"; return 0; }
-			fsize = (int32_t)fi.fsize;
+			fsize = (int32_t)fi->fsize;
 			file_n++;
 			opened = 1;
 			pregap = 0;

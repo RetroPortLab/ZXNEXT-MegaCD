@@ -4,7 +4,7 @@ CC      := clang
 LD      := ld.lld
 OBJCOPY := llvm-objcopy
 TARGET  := --target=riscv32-unknown-elf -march=rv32ic -mabi=ilp32
-CFLAGS  := $(TARGET) -Oz -ffreestanding -fno-common -fno-strict-aliasing -ffunction-sections -fdata-sections \
+CFLAGS  := $(TARGET) -Oz -ffreestanding -fno-common -fno-strict-aliasing -ffunction-sections -fdata-sections -fstack-usage \
            $(EXTRA) -Wall -Wno-unused-function -Wno-initializer-overrides -Wno-empty-body -I. -Ifatfs -Iinclude
 SRCS    := main.c mcd.c pi.c lib.c sd.c osd.c input.c fatfs/ff.c fatfs/ffunicode.c
 B       ?= build
@@ -37,7 +37,9 @@ $(B)/start.o: start.S
 $(B)/fw.elf: $(OBJS) $(LDS)
 	$(LD) -T $(LDS) --gc-sections -o $@ $(OBJS)
 	@e=$$(llvm-nm $@ | sed -n 's/ [A-Za-z] __bss_end$$//p'); t=$$(llvm-nm $@ | sed -n 's/ [A-Za-z] __stack_top$$//p'); \
-	if [ $$((0x$$t - 0x$$e)) -lt 1408 ]; then echo "firmware too big: $$((0x$$t - 0x$$e)) bytes left for the stack (1408 needed)"; rm -f $@; exit 1; fi
+	python3 tools/stack_peak.py $@ $(B) $$((0x$$t - 0x$$e)) || { echo "firmware too big for its stack"; rm -f $@; exit 1; }
+# (0.65: the stack's deepest chain measured, with 64 bytes to spare, in place
+# of a fixed 1408 bytes free, which 0.63 and 0.64 passed and still overran)
 
 $(B)/fw.bin: $(B)/fw.elf
 	$(OBJCOPY) -O binary $< $@
