@@ -150,7 +150,11 @@ own tools use it:
   0.63; `/tmp` if that can't run programs; about 12 seconds at the
   console's 115,200 baud) and starts it. Nothing is written to the Pi's
   own card. If it can't start, the message says where it stopped and the
-  last thing the Pi said. After that the core and the
+  last thing the Pi said. Any `mcdpi` still running from before is stopped
+  first (0.64).
+- `mcdpi` keeps the `.chd`'s bytes in the Pi's RAM as they come (at most
+  200 MB, always leaving 150 MB free: NextPi's own files live in its RAM
+  too), so CD audio and video don't wait on the Next's SD card. After that the core and the
   Pi talk at 3 Mbit/s. The Pi keeps `mcdpi` until it is switched off, so
   later discs start at once.
 - `mcdpi` (source in `pi/`, built on libchdr) asks the core for the parts of
@@ -196,10 +200,10 @@ MiSTer keeps in block RAM, are in the KS3's SRAM here.
 
 ## Building from source
 
-Double-click `build_all_0.63.bat` (Vivado 2020.2 or newer, the free edition).
+Double-click `build_all_0.64.bat` (Vivado 2020.2 or newer, the free edition).
 It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 (a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
-`release\NEXTMegaCD_0.63.zip`.
+`release\NEXTMegaCD_0.64.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
 need clang and ld.lld: `make -C fw`. The Pi's program (`pi/`) comes

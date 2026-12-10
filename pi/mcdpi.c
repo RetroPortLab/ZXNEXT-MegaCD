@@ -44,7 +44,7 @@
 #include <libchdr/chd.h>
 #include <libchdr/cdrom.h>
 
-#define PROTO     14          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
+#define PROTO     15          // (0.25: 2, the program /tmp/mcdpi2: a Pi still holding 1 gets the new one)
 #define IDLE_EXIT 60          // seconds with no word from the core: give the console back
 #define NSLOT     24          // decoded hunks kept (PROTO 14: 24; 0.29: 10, was 8)
 #define AHEAD     6           // hunks read ahead of the one playing (0.29: 6, about 0.6 s of audio)
@@ -136,14 +136,17 @@ static void c_clear(void)
 	for (int i = 0; i < CBINS; i++) while (cbin[i]) { ce *e = cbin[i]; cbin[i] = e->next; free(e); }
 	c_bytes = 0;
 	if (!c_max) {
-		// what the cache may take: the RAM free now, less 96 MB, at most 400 MB
+		// what the cache may take: the RAM free now, less 150 MB, at most 200 MB
+		// (PROTO 15, was less 96 MB, at most 400 MB: the Pi's / and /tmp are
+		// in its RAM too (NextPi's overlay on a tmpfs), so a big cache could
+		// leave no room for anything else, mcdpi's own next copy included)
 		FILE *f = fopen("/proc/meminfo", "r");
 		char l[128]; unsigned long kb = 0;
 		while (f && fgets(l, sizeof(l), f)) if (sscanf(l, "MemAvailable: %lu", &kb) == 1) break;
 		if (f) fclose(f);
 		size_t avail = (size_t)kb * 1024;
-		c_max = avail > (96u << 20) ? avail - (96u << 20) : 0;
-		if (c_max > (400u << 20)) c_max = 400u << 20;
+		c_max = avail > (150u << 20) ? avail - (150u << 20) : 0;
+		if (c_max > (200u << 20)) c_max = 200u << 20;
 	}
 	pthread_mutex_unlock(&cm);
 }

@@ -10,7 +10,7 @@
 // Starting it: the Pi's serial console (115200 baud, prompt "SUP> "), as
 // .pisend and the NextPi tools do: admin mode, mcdpi copied to /tmp in
 // base64 if it isn't there yet (it stays until the Pi is switched off), then
-// run; it answers "MCDPI14 3" and both sides go to 3 Mbit/s.
+// run; it answers "MCDPI15 3" and both sides go to 3 Mbit/s.
 //
 // GPL-3.0
 #include "lib.h"
@@ -27,7 +27,7 @@
 #define GO       (1u << 20)
 #define RTS_PIN  (1u << 10)      // (read)
 #define DIV_CON  466u          // 115200
-#define PI_PROTO 14            // mcdpi's (pi/mcdpi.c PROTO): $D/mcdpi14 (0.63: /dev/shm first), "MCDPI14"
+#define PI_PROTO 15            // mcdpi's (pi/mcdpi.c PROTO): $D/mcdpi15 (0.63: /dev/shm first), "MCDPI15"
 // The Pi's "3 Mbit/s" is 3.000 on its PL011 UART but 2.841 on the mini UART
 // (250 MHz / 88), and "2 Mbit/s" 1.953 there: 5 % off is enough to spoil
 // long packets while a ping still gets through, which is what 0.20 did
@@ -258,7 +258,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to $D/mcdpi14 (0.63; was /tmp), in base64 (one line at a
+// mcdpi.gz from the core's folder to $D/mcdpi15 (0.63; was /tmp), in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -268,7 +268,7 @@ static int upload(void)
 	step = 'F';                // (0.61) mcdpi.gz not on the card
 	while (f_open(&f, where[i], FA_READ) != FR_OK) if (++i == 2) return 0;
 	step = 'U';
-	note(" Copying mcdpi to the Pi...");
+	note(" Copying mcdpi to the Pi");
 	puts_("base64 -d >$D/m.gz <<'Z'\r");
 	wait_for("\n", 1000);
 	UINT n;
@@ -285,7 +285,7 @@ static int upload(void)
 	f_close(&f);
 	// (0.62: and said so: else df shows how full /tmp is, for the message)
 	step = 'W';
-	puts_("Z\rgunzip -c $D/m.gz >$D/mcdpi14&&chmod +x $D/mcdpi14&&echo GO''OD;rm -f $D/m.gz\r");
+	puts_("Z\rgunzip -c $D/m.gz >$D/mcdpi15&&chmod +x $D/mcdpi15&&echo GO''OD;rm -f $D/m.gz\r");
 	return ok && wait_for("GOOD", 8000) && wait_for("SUP", 3000);
 }
 
@@ -306,7 +306,7 @@ static int start(void)
 	if (calibrate(div3, sizeof(div3)) || calibrate(div2, sizeof(div2))) { if (pi_fc) flow(); return up = 1; }
 	int was = osd_visible();
 	if (!was) { osd_clear(); osd_show(1); }
-	note(" Waiting for the Pi...");
+	note(" Waiting for the Pi");
 	PI_CTRL = DIV_CON | RAW | RESTART;
 	seen = 0; step = 'P';
 	for (int i = 0; i < 24; i++) ptail[i] = ' ';
@@ -323,24 +323,25 @@ static int start(void)
 		// 0.63: mcdpi's folder, D in the Pi's shell: the first of these it can
 		// write and run a program from (/dev/shm is RAM: the Pi's card isn't
 		// written at all, and a card gone read-only doesn't matter). With
-		// neither, the shell's own errors are in the message.
+		// neither, the shell's own errors are in the message. 0.64: any mcdpi
+		// still running stopped first, its RAM (the cache) given back.
 		step = 'D';
-		puts_("D=;for d in /dev/shm /tmp;do echo :>$d/.x&&chmod +x $d/.x&&$d/.x&&D=$d&&break;done;[ $D ]&&echo D''=OK\r");
+		puts_("pkill mcdpi;D=;for d in /dev/shm /tmp;do echo :>$d/.x;chmod +x $d/.x;$d/.x&&D=$d&&break;done;[ $D ]&&echo D''=OK\r");
 		ok = wait_for("D=OK", 3000);
 	}
 	if (ok) {
 		// (the command's own echo has HA''VE and NE''ED split)
 		step = 'H';
-		puts_("test -x $D/mcdpi14&&echo HA''VE||echo NE''ED\r");
+		puts_("test -x $D/mcdpi15&&echo HA''VE||echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
-		note(" Starting mcdpi on the Pi...");
+		note(" Starting mcdpi on the Pi");
 		step = 'S';
-		puts_("$D/mcdpi14\r");
+		puts_("$D/mcdpi15\r");
 		ok = 0;
-		if (wait_for("MCDPI14 ", 5000)) {
+		if (wait_for("MCDPI15 ", 5000)) {
 			int c = getb_t(100);
 			delay_ms(20);
 			step = 'C';
