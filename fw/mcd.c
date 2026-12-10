@@ -41,7 +41,7 @@ typedef struct {
 	uint8_t file;           // which FILE line of the .cue (0 the first)
 } track_t;
 
-#define MAX_TRACKS 56       // (0.65: 56 again, the stack measured; 0.63: 50, for the Pi folder test; 0.62: 56, the same; 0.61: 64, for the Pi start-up message; 0.60: 76, for the cartridge save RAM; 0.59: 99 again, the readouts gone; 0.57: 58, for the diagnostic readout; 0.48: 99 again, the sector buffer shared; 0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
+#define MAX_TRACKS 52       // (0.66: 52, for the per-game saves; 0.65: 56 again, the stack measured; 0.63: 50, for the Pi folder test; 0.62: 56, the same; 0.61: 64, for the Pi start-up message; 0.60: 76, for the cartridge save RAM; 0.59: 99 again, the readouts gone; 0.57: 58, for the diagnostic readout; 0.48: 99 again, the sector buffer shared; 0.47: 54, 0.44: 65, 0.26: 95, 0.30: 92, 0.32: 87, 0.34: 80, 0.37: 72, 0.40: 71, 0.41: 70, 0.42: 69, 0.43: 68, was 99: for the stack; no Mega CD disc has so many)
 static track_t trk[MAX_TRACKS + 1];
 static int ntrk;                 // toc.last
 static int32_t toc_end;
@@ -89,7 +89,7 @@ int mcd_tracks(void) { return ntrk; }
 static int cue_file_path(int n, char *out)
 {
 	FIL f; UINT got; int k = -1;
-	char *buf = (char *)secbuf, line[160];
+	char *buf = (char *)secbuf, *line = (char *)secbuf + 1024;   // (0.66: the line in secbuf too, past the 512 read, not the stack)
 	if (f_open(&f, cue_path, FA_READ) != FR_OK) return 0;
 	UINT len = 0, pos = 0; int done = 0;
 	while (!done) {
@@ -99,7 +99,7 @@ static int cue_file_path(int n, char *out)
 			if (pos >= len) { if (f_read(&f, buf, 512, &got) != FR_OK || !got) { done = 1; break; } len = got; pos = 0; }
 			char c = buf[pos++];
 			if (c == '\n') break;
-			if (c != '\r' && ln < (int)sizeof(line) - 1) line[ln++] = c;
+			if (c != '\r' && ln < 159) line[ln++] = c;
 		}
 		line[ln] = 0;
 		char *l = line; while (*l == ' ' || *l == '\t') l++;
@@ -155,7 +155,7 @@ static int pmsf(char *s)          // "mm:ss:ff" -> sectors, -1 if not one
 static __attribute__((noinline)) int load_cue(const char **why)
 {
 	FIL f; UINT got;
-	char *buf = (char *)secbuf, line[160];
+	char *buf = (char *)secbuf, *line = (char *)secbuf + 1536;   // (0.66: the line past the FILINFO, not the stack)
 	char *fname = pathbuf;
 	if (f_open(&f, cue_path, FA_READ) != FR_OK) { *why = "Can't open the .cue"; return 0; }
 	int pregap = 0, file_n = -1, opened = 0;
@@ -169,7 +169,7 @@ static __attribute__((noinline)) int load_cue(const char **why)
 			if (pos >= len) { if (f_read(&f, buf, 512, &got) != FR_OK || !got) { eof = 1; break; } len = got; pos = 0; }
 			char c = buf[pos++];
 			if (c == '\n') break;
-			if (c != '\r' && ln < (int)sizeof(line) - 1) line[ln++] = c;
+			if (c != '\r' && ln < 159) line[ln++] = c;
 		}
 		line[ln] = 0;
 		char *l = line; while (*l == ' ' || *l == '\t') l++;

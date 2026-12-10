@@ -9,6 +9,9 @@ Lab).
 
 ![NEXTMegaCD](assets/core_megacd.png)
 
+> **0.66:** each game keeps its own saves, as on MiSTer (see
+> [What it does](#what-it-does)).
+>
 > **0.65, the first release.** Played on a real KS3: Mega CD games from
 > `.cue` / `.bin` or `.chd` (decoded on the Next's Pi accelerator, with
 > smooth CD audio and FMV), and Mega Drive cartridges with their save RAM.
@@ -39,15 +42,18 @@ Lab).
   (0.60) is kept next to it as a `.srm` file of the same name, written a
   moment after the game saves.
 - Discs as `.cue` + `.bin`: one `.bin` for the whole disc, or one per track.
-  Data tracks of 2048 or 2352 bytes a sector; up to 56 tracks a disc.
+  Data tracks of 2048 or 2352 bytes a sector; up to 52 tracks a disc.
 - Discs as `.chd` (0.20), with the Next's Raspberry Pi accelerator doing the
   decoding: see [CHD discs](#chd-discs).
 - The Mega CD BIOS from the SD card (not included), chosen in the menu: any
   `.bin` or `.rom` file (128 KB; a byte-swapped dump is turned round). With
   none chosen, a `cd_bios.rom` next to a disc is used for that disc, else
   `\megacd\boot.rom`.
-- The backup RAM (game saves) kept in `\megacd\backup.brm`, written a moment
-  after a game saves.
+- The backup RAM (game saves), one per game as on MiSTer (0.66): kept next
+  to the disc as `<game>.brm`, written a moment after the game saves. Every
+  disc of a multi-disc game shares one (" (Disc N)" is left out of the
+  name). A new one starts formatted and empty. With no disc in (the BIOS's
+  own screen) the shared `\megacd\backup.brm` is used.
 - Region: from the BIOS, or set to USA, Europe or Japan.
 - Multi-disc games: choosing another disc from the same folder swaps the
   disc in the running console, as opening the tray would.
@@ -85,6 +91,13 @@ ran any build before 0.65, delete `\megacd\nextmegacd.cfg` once: 0.63 and
 not starting, "CLOSE THE CD DOOR", CD audio stopping). Your saves in
 `backup.brm` are not affected by this.
 
+**Saves from before 0.66** are in the shared `\megacd\backup.brm`, which
+every game used. From 0.66 each game has its own `<game>.brm` next to its
+disc, starting empty. To keep a game's old saves, copy `backup.brm` next to
+its disc and rename it after the disc (for example `Sonic CD (USA).brm` next
+to `Sonic CD (USA).chd`). The RAM cartridge's `ramcart.brm` likewise becomes
+`<game>.cart.brm`.
+
 | Path | What it is |
 | --- | --- |
 | `\machines\megacd\core3.bit`, `core.cfg`, `core.nxi` | The core, its name and its picture for the cores screen |
@@ -94,7 +107,9 @@ not starting, "CLOSE THE CD DOOR", CD audio stopping). Your saves in
 | `\megacd\<game>\<game>.chd` | A disc as a CHD (needs the Pi accelerator) |
 | `\megacd\<game>\cd_bios.rom` | A BIOS for that game only (optional) |
 | `\megacd\nextmegacd.cfg` | Settings, written by the core |
-| `\megacd\backup.brm` | The backup RAM, written by the core |
+| `\megacd\<game>\<game>.brm` | That game's backup RAM (0.66), written by the core |
+| `\megacd\<game>\<game>.cart.brm` | That game's backup RAM cartridge, if it is on |
+| `\megacd\backup.brm` | The backup RAM with no disc in, written by the core |
 | `\megacd\<game>\<game>.srm` | A Mega Drive cartridge's save RAM, written by the core |
 
 ## Using it
@@ -118,7 +133,7 @@ not starting, "CLOSE THE CD DOOR", CD audio stopping). Your saves in
 | Reset console | Restarts the console |
 | BIOS | Opens a list of BIOS files (`.bin`, `.rom`, up to 256 KB) and restarts the console with the one chosen, kept in the settings. Left goes back to `boot.rom` |
 | Controls | Mega Drive pads on or off, 3- or 6-button pads for games, which port is player 1 |
-| Console options | Sprite limit (normal / high), FM chip (YM2612 / YM3438), CRAM dots, backup RAM cartridge (128 KB, kept in `\megacd\ramcart.brm`), border (the VDP's border, framed as a TV shows it), composite blend, H32 width (stretched / narrow as a TV), 720p scaling (smooth / sharp whole pixels), audio filter (off / soft ~5 kHz / Model 1-like ~3.6 kHz), audio boost (off / x2 / x4) |
+| Console options | Sprite limit (normal / high), FM chip (YM2612 / YM3438), CRAM dots, backup RAM cartridge (128 KB, kept per game as `<game>.cart.brm`), border (the VDP's border, framed as a TV shows it), composite blend, H32 width (stretched / narrow as a TV), 720p scaling (smooth / sharp whole pixels), audio filter (off / soft ~5 kHz / Model 1-like ~3.6 kHz), audio boost (off / x2 / x4) |
 | Region | Auto (as the BIOS says), USA, Europe (PAL 50 Hz) or Japan |
 | Aspect ratio | At 720p: 4:3, or wider. 480p is always 4:3 |
 | Scanlines | Off, 25 %, 50 % or 75 % |
@@ -216,10 +231,10 @@ MiSTer keeps in block RAM, are in the KS3's SRAM here.
 
 ## Building from source
 
-Double-click `build_all_0.65.bat` (Vivado 2020.2 or newer, the free edition).
+Double-click `build_all_0.66.bat` (Vivado 2020.2 or newer, the free edition).
 It builds `vivado\build\nextmegacd.bit`, copies it to a Next SD card it finds
 (a drive with `TBBLUE.FW`) as `\machines\megacd\core3.bit`, and makes
-`release\NEXTMegaCD_0.65.zip`.
+`release\NEXTMegaCD_0.66.zip`.
 
 The menu firmware (`fw/`) comes ready-built in `fw/hex`. To rebuild it you
 need clang and ld.lld: `make -C fw`. The build measures the firmware's

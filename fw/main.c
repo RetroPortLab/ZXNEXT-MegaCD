@@ -13,7 +13,7 @@
 #include "mcd.h"
 #include "pi.h"
 
-#define VERSION "NEXTMegaCD 0.65"
+#define VERSION "NEXTMegaCD 0.66"
 #define MACHINE "Mega CD"
 
 #define CORE_CFG    REG(0x1C)
@@ -204,10 +204,29 @@ static uint16_t tst_rd(uint32_t a) { TST_ADDR = a; TST_CTRL = 1; tst_wait(); ret
 static char status_msg[34];
 
 // ------------------------------------------------------------ backup RAM
-// The Mega CD's own 8 KB backup RAM, kept in /megacd/backup.brm (one for
-// all games, as in the console) and written a while after a game stops
+// The Mega CD's own 8 KB backup RAM, written a while after a game stops
 // changing it.  A new one is formatted as MiSTer's Main does it.
-static const char *brm_name(void) { return "/megacd/backup.brm"; }
+// 0.66: one per game, as MiSTer's saves: next to the disc, its name's ending
+// .brm, " (Disc N)" left out so every disc of a game shares it ("Snatcher
+// (USA) (Disc 2).cue" -> "Snatcher (USA).brm"); the backup RAM cartridge's
+// likewise, .cart.brm.  With no disc in (the BIOS's own screen), and for a
+// Mega Drive cartridge, the shared /megacd/backup.brm and ramcart.brm.
+static char game_path[PATH_LEN];        // the disc or cartridge loaded ("": none)
+static char tmp_a[128], tmp_b[PATH_LEN];   // (path buffers shared: see bios_file)
+// its save's name, in tmp_b (free whenever a save is read or written)
+static __attribute__((noinline)) const char *save_name(const char *ext, const char *shared)
+{
+	if (!game_path[0] || (cart_in && shared)) return shared;
+	char *p = tmp_b;
+	strlcpy_(p, game_path, PATH_LEN - 12);
+	char *e = strrchr(p, '.'), *s = strrchr(p, '/');
+	if (e && (!s || e > s)) *e = 0;
+	for (char *d = s ? s : p; *d; d++)
+		if (!memcmp(d, " (Disc ", 7)) { char *q = strchr(d + 1, ')'); if (q) memmove(d, q + 1, strlen(q + 1) + 1); break; }
+	strlcat_(p, ext, PATH_LEN);
+	return p;
+}
+static const char *brm_name(void) { return save_name(".brm", "/megacd/backup.brm"); }
 static const uint8_t brm_tail[64] = {
 	0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x00, 0x00, 0x00, 0x00, 0x40,
 	0x00, 0x7D, 0x00, 0x7D, 0x00, 0x7D, 0x00, 0x7D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -249,7 +268,7 @@ static void brm_save(void)
 // the SRAM it is a byte in the low half of each word from CART_ADDR (the
 // place a game cartridge's ROM takes: the two are never in together).
 #define RCART_SIZE 0x20000u
-static const char *rcart_name(void) { return "/megacd/ramcart.brm"; }
+static const char *rcart_name(void) { return save_name(".cart.brm", "/megacd/ramcart.brm"); }
 
 static __attribute__((noinline)) void rcart_load(void)
 {
@@ -286,21 +305,25 @@ static void rcart_save(void)
 }
 
 static void srm_save(void);
+static uint8_t pending, rpending;
+// the saves written since the last look (0.66: also before another game)
+static void brm_flush(void)
+{
+	if (BRM_DIRTY & 1) { if ((VID_DBG2 >> 31) & 1) rpending = 1; else pending = 1; }
+	if (pending) brm_save();
+	if (rpending && ramcart && !cart_in) rcart_save();
+	if (rpending && cart_in) srm_save();   // (0.60) a cartridge's save RAM
+	pending = rpending = 0;
+}
 static void brm_poll(void)
 {
 	static uint32_t next, last_write;
-	static int pending, rpending;
 	uint32_t now = millis();
 	if ((int32_t)(now - next) < 0) return;
 	next = now + 250;
 	int rc = (VID_DBG2 >> 31) & 1;         // the cartridge's part of the flag
 	if (BRM_DIRTY & 1) { if (rc) rpending = 1; else pending = 1; last_write = now; }
-	else if ((pending || rpending) && now - last_write > 1500) {
-		if (pending) brm_save();
-		if (rpending && ramcart && !cart_in) rcart_save();
-		if (rpending && cart_in) srm_save();   // (0.60) a cartridge's save RAM
-		pending = rpending = 0;
-	}
+	else if ((pending || rpending) && now - last_write > 1500) brm_flush();
 }
 
 // ------------------------------------------------------------ BIOS
@@ -310,8 +333,7 @@ static void brm_poll(void)
 // dump, "ESAG" at 0x100, is turned round).  Its header gives the region
 // (0x1F0: J, U, E).
 // (path buffers shared: disc_insert's two are free again by the time
-// console_start and bios_file use them)
-static char tmp_a[128], tmp_b[PATH_LEN];
+// console_start and bios_file use them; tmp_a, tmp_b above)
 static int bios_file(const char *dir, FIL *f)
 {
 	char *p = tmp_b;
@@ -355,13 +377,12 @@ static int bios_load(const char *dir)
 // name's ending .srm, as the 68000 sees it from 200000 (a game's odd bytes
 // only, or both), and written a while after the game stops changing it.
 static uint32_t srm_size;               // bytes kept (0: no save RAM)
-static char srm_path[PATH_LEN];
 
 static __attribute__((noinline)) void srm_load(void)
 {
 	FIL f; UINT n = 0;
 	uint32_t a = 0;
-	if (f_open(&f, srm_path, FA_READ) == FR_OK) {
+	if (f_open(&f, save_name(".srm", 0), FA_READ) == FR_OK) {
 		while (a < srm_size && f_read(&f, scratch, 2048, &n) == FR_OK && n >= 2) {
 			for (UINT i = 0; i + 1 < n && a + i < srm_size; i += 2) tst_wr(SRM_ADDR + a + i, (scratch[i] << 8) | scratch[i + 1]);
 			a += n & ~1u;
@@ -374,7 +395,7 @@ static __attribute__((noinline)) void srm_load(void)
 static void srm_save(void)
 {
 	FIL f; UINT n;
-	if (!srm_size || f_open(&f, srm_path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return;
+	if (!srm_size || f_open(&f, save_name(".srm", 0), FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return;
 	for (uint32_t a = 0; a < srm_size; a += 1024) {
 		for (int i = 0; i < 1024; i += 2) { uint16_t w = tst_rd(SRM_ADDR + a + i); scratch[i] = w >> 8; scratch[i + 1] = w; }
 		f_write(&f, scratch, srm_size - a < 1024 ? srm_size - a : 1024, &n);
@@ -433,9 +454,7 @@ static int cart_load(const char *path)
 	CART_CFG = (1u << 23) | (srm_size ? 1u << 22 : 0) | (size <= 0x200000 ? 1u << 21 : 0) | (((m - 1) >> 13) & 0x1FF);
 	cart_in = 1;
 	if (srm_size) {
-		strlcpy_(srm_path, path, sizeof(srm_path));
-		char *e = strrchr(srm_path, '.');
-		if (e && strlen(srm_path) + 4 < sizeof(srm_path)) strcpy(e, ".srm");
+		strlcpy_(game_path, path, sizeof(game_path));
 		srm_load();
 	}
 	printf_("cart: %s, %u KB, region %u\n", path, (unsigned)(size >> 10), cart_region);
@@ -457,8 +476,7 @@ static int console_start(const char *disc)
 	char *dir = tmp_a;
 	const char *why = 0;
 	status_msg[0] = 0;
-	if (running) brm_save();
-	if (running && cart_in) srm_save();   // (0.60)
+	if (running) { pending = 1; brm_flush(); }   // (0.66: the game's own saves, before its name goes)
 	running = 0;
 	cfg_shadow = (cfg_shadow & ~CC_RUN) | CC_COLD;
 	core_write();
@@ -468,12 +486,13 @@ static int console_start(const char *disc)
 	int cart = disc && is_cart(disc);
 	// (a cartridge runs without the Mega CD's BIOS too)
 	if (!bios_load(disc ? dir : "") && !cart) return 0;
-	brm_load();
+	strlcpy_(game_path, disc ? disc : "", sizeof(game_path));   // (0.66: whose saves)
 	// the main CPU's work RAM and the PRG-RAM start clear
 	for (uint32_t a = 0; a < 0x10000; a += 2) tst_wr(WORK_ADDR + a, 0);
 	mcd_unload();
 	if (cart) { status_msg[0] = 0; if (!cart_load(disc)) return 0; }
-	else if (disc && !mcd_load(disc, &why)) strlcpy_(status_msg, why, sizeof(status_msg));
+	else if (disc && !mcd_load(disc, &why)) { strlcpy_(status_msg, why, sizeof(status_msg)); game_path[0] = 0; }
+	brm_load();                        // (0.66: after the disc, for its name)
 	if (!cart && ramcart) rcart_load();
 	(void)BRM_DIRTY;
 	mcd_reset();
