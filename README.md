@@ -9,10 +9,9 @@ Lab).
 
 ![NEXTMegaCD](assets/core_megacd.png)
 
-> **0.66:** each game keeps its own saves, as on MiSTer (see
-> [What it does](#what-it-does)).
->
-> **0.65, the first release.** Played on a real KS3: Mega CD games from
+> **0.68:** each game keeps its own saves, as on MiSTer (0.66), and the
+> buttons can be remapped to any key or pad button from the menu (Controls >
+> Remap buttons). Played on a real KS3 since 0.65: Mega CD games from
 > `.cue` / `.bin` or `.chd` (decoded on the Next's Pi accelerator, with
 > smooth CD audio and FMV), and Mega Drive cartridges with their save RAM.
 > Coming from a test build? Delete `\megacd\nextmegacd.cfg` first: see
