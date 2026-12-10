@@ -27,7 +27,7 @@
 #define GO       (1u << 20)
 #define RTS_PIN  (1u << 10)      // (read)
 #define DIV_CON  466u          // 115200
-#define PI_PROTO 14            // mcdpi's (pi/mcdpi.c PROTO): /tmp/mcdpi14, "MCDPI14"
+#define PI_PROTO 14            // mcdpi's (pi/mcdpi.c PROTO): $D/mcdpi14 (0.63: /dev/shm first), "MCDPI14"
 // The Pi's "3 Mbit/s" is 3.000 on its PL011 UART but 2.841 on the mini UART
 // (250 MHz / 88), and "2 Mbit/s" 1.953 there: 5 % off is enough to spoil
 // long packets while a ping still gets through, which is what 0.20 did
@@ -219,7 +219,7 @@ static int seen;            // anything at all from the Pi
 // 0.61: for the message when mcdpi doesn't start: the step it got to, and
 // the last 20 characters the Pi's console said (LF as '|')
 static char step = '-';
-static char ptail[21];
+static char ptail[25];
 static uint8_t t_esc;
 static void tail_add(int c)
 {
@@ -228,8 +228,8 @@ static void tail_add(int c)
 	if (t_esc) { if (c >= 64 && c != '[') t_esc = 0; return; }
 	if (c == '\r') return;
 	if (c < 32 || c > 126) c = '|';
-	for (int i = 0; i < 19; i++) ptail[i] = ptail[i + 1];
-	ptail[19] = c;
+	for (int i = 0; i < 23; i++) ptail[i] = ptail[i + 1];
+	ptail[23] = c;
 }
 
 // the text a (1) or b (2) from the console, 0 if neither in time
@@ -258,7 +258,7 @@ static void note(const char *s)
 
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-// mcdpi.gz from the core's folder to /tmp/mcdpi14, in base64 (one line at a
+// mcdpi.gz from the core's folder to $D/mcdpi14 (0.63; was /tmp), in base64 (one line at a
 // time, each echoed back before the next goes)
 static int upload(void)
 {
@@ -269,7 +269,7 @@ static int upload(void)
 	while (f_open(&f, where[i], FA_READ) != FR_OK) if (++i == 2) return 0;
 	step = 'U';
 	note(" Copying mcdpi to the Pi...");
-	puts_("base64 -d >/tmp/m.gz <<'Z'\r");
+	puts_("base64 -d >$D/m.gz <<'Z'\r");
 	wait_for("\n", 1000);
 	UINT n;
 	int ok = 1;
@@ -285,7 +285,7 @@ static int upload(void)
 	f_close(&f);
 	// (0.62: and said so: else df shows how full /tmp is, for the message)
 	step = 'W';
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi14 && chmod +x /tmp/mcdpi14 && echo GO''OD || df -k /tmp; rm -f /tmp/m.gz\r");
+	puts_("Z\rgunzip -c $D/m.gz >$D/mcdpi14&&chmod +x $D/mcdpi14&&echo GO''OD;rm -f $D/m.gz\r");
 	return ok && wait_for("GOOD", 8000) && wait_for("SUP", 3000);
 }
 
@@ -309,7 +309,7 @@ static int start(void)
 	note(" Waiting for the Pi...");
 	PI_CTRL = DIV_CON | RAW | RESTART;
 	seen = 0; step = 'P';
-	for (int i = 0; i < 20; i++) ptail[i] = ' ';
+	for (int i = 0; i < 24; i++) ptail[i] = ' ';
 	int ok = 0;
 	// its prompt (it may still be starting: a minute, if it says anything)
 	for (int i = 0; i < 30 && !ok && (i < 5 || seen); i++) {
@@ -320,16 +320,25 @@ static int start(void)
 		step = 'A';
 		puts_("nextpi-admin_enable\r");
 		wait_for("SUP#", 3000);
+		// 0.63: mcdpi's folder, D in the Pi's shell: the first of these it can
+		// write and run a program from (/dev/shm is RAM: the Pi's card isn't
+		// written at all, and a card gone read-only doesn't matter). With
+		// neither, the shell's own errors are in the message.
+		step = 'D';
+		puts_("D=;for d in /dev/shm /tmp;do echo :>$d/.x&&chmod +x $d/.x&&$d/.x&&D=$d&&break;done;[ $D ]&&echo D''=OK\r");
+		ok = wait_for("D=OK", 3000);
+	}
+	if (ok) {
 		// (the command's own echo has HA''VE and NE''ED split)
 		step = 'H';
-		puts_("test -x /tmp/mcdpi14 && echo HA''VE || echo NE''ED\r");
+		puts_("test -x $D/mcdpi14&&echo HA''VE||echo NE''ED\r");
 		ok = wait_for2("HAVE", "NEED", 3000);
 		if (ok == 2) ok = upload();
 	}
 	if (ok) {
 		note(" Starting mcdpi on the Pi...");
 		step = 'S';
-		puts_("/tmp/mcdpi14\r");
+		puts_("$D/mcdpi14\r");
 		ok = 0;
 		if (wait_for("MCDPI14 ", 5000)) {
 			int c = getb_t(100);
