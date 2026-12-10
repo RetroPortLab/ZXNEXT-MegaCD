@@ -220,8 +220,12 @@ static int seen;            // anything at all from the Pi
 // the last 20 characters the Pi's console said (LF as '|')
 static char step = '-';
 static char ptail[21];
+static uint8_t t_esc;
 static void tail_add(int c)
 {
+	// (0.62: a terminal's escape sequences, as the shell's ESC [6n, left out)
+	if (c == 27) { t_esc = 1; return; }
+	if (t_esc) { if (c >= 64 && c != '[') t_esc = 0; return; }
 	if (c == '\r') return;
 	if (c < 32 || c > 126) c = '|';
 	for (int i = 0; i < 19; i++) ptail[i] = ptail[i + 1];
@@ -279,8 +283,10 @@ static int upload(void)
 		ok = wait_for("\n", 1000);
 	}
 	f_close(&f);
-	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi14 && chmod +x /tmp/mcdpi14; rm -f /tmp/m.gz\r");
-	return ok && wait_for("SUP", 5000);
+	// (0.62: and said so: else df shows how full /tmp is, for the message)
+	step = 'W';
+	puts_("Z\rgunzip -c /tmp/m.gz >/tmp/mcdpi14 && chmod +x /tmp/mcdpi14 && echo GO''OD || df -k /tmp; rm -f /tmp/m.gz\r");
+	return ok && wait_for("GOOD", 8000) && wait_for("SUP", 3000);
 }
 
 // 0.37: flow control.  The line is quiet now, the Pi's FIFO empty, so RTS
