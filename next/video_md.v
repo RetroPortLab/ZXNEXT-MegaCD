@@ -453,6 +453,7 @@ end
 // on this signal instead (HDMI keeps the 480p picture without it).
 reg  [11:0] p15_s = 0;
 reg  [2:0] c15_s = 0;          // {blank, hs, vs}
+reg         vbl_l15 = 1;       // (0.69) the vertical blanking as it was at the line's sync
 reg  [23:0] rgb15 = 0;
 reg         de15 = 0, hs15 = 0, vs15 = 0, sel15 = 0, hs_q15 = 0;
 reg  [12:0] idle15 = 13'h1FFF;
@@ -461,7 +462,15 @@ reg   [8:0] v15 = 0;
 always @(posedge clk_pix) begin
 	sel15 <= rgb15k;
 	p15_s <= pix_hold;
-	c15_s <= {hbl_in | vbl_in, hs_in, vs_in};
+	// (0.69) a line counts as picture only if the vertical blanking was
+	// already over at its sync: the VDP ends it a little before the line
+	// does, which made a sliver of picture ahead of the first line. The menu
+	// (osd.v) took the sliver for a frame's start and the first line for
+	// another, and with the wrong one of the two it measured a frame of one
+	// line and never drew itself (15 kHz only; which one was chance, and a
+	// console reset could turn it over).
+	if (hs_in & ~c15_s[1]) vbl_l15 <= vbl_in;
+	c15_s <= {hbl_in | vbl_in | vbl_l15, hs_in, vs_in};
 	// black outside the picture: a TV takes its black level from the back
 	// porch, so colour there darkens everything
 	// no console picture (not running yet): a 15 kHz frame of our own, so
